@@ -6,6 +6,9 @@
 #include "duckdb/common/arrow/arrow_appender.hpp"
 #include "duckdb/common/bswap.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include "duckdb/common/vector/array_vector.hpp"
+#include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 
 namespace duckdb {
 
@@ -190,15 +193,126 @@ idx_t ColumnDataCollectionSerializer::Serialize(ArrowAppender& appender) {
 
   return 1;
 }
-idx_t ColumnDataCollectionSerializer::Serialize(const ColumnDataCollection& buffer) {
-  if (buffer.Count() == 0) {
+
+void ColumnDataCollectionSerializer::Append(DataChunk& chunk, idx_t from, idx_t to,
+                                            idx_t capacity) {
+  if (!appender) {
+    appender =
+        make_uniq<ArrowAppender>(chunk.GetTypes(), capacity, options, extension_types);
+  }
+  appender->Append(chunk, from, to, chunk.size());
+}
+
+idx_t ColumnDataCollectionSerializer::Serialize() {
+  if (!appender || appender->RowCount() == 0) {
     return 0;
   }
-  ArrowAppender appender(buffer.Types(), buffer.Count(), options, extension_types);
-  for (auto& chunk : buffer.Chunks()) {
-    appender.Append(chunk, 0, chunk.size(), chunk.size());
+  auto batches = Serialize(*appender);
+  appender.reset();
+  return batches;
+}
+
+static bool HasOffsets(const LogicalType& type) {
+  switch (type.InternalType()) {
+    case PhysicalType::VARCHAR:
+    case PhysicalType::LIST:
+      return true;
+    case PhysicalType::ARRAY:
+      return HasOffsets(ArrayType::GetChildType(type));
+    case PhysicalType::STRUCT:
+      for (auto& child : StructType::GetChildTypes(type)) {
+        if (HasOffsets(child.second)) {
+          return true;
+        }
+      }
+      return false;
+    default:
+      return false;
   }
-  return Serialize(appender);
+}
+
+// Walks rows [from, to) as ArrowAppender appends them, adding row i to usage[i - from]
+static void AddOffsetUsage(const Vector& input, idx_t from, idx_t to, idx_t* usage) {
+  const auto& type = input.GetType();
+  if (!HasOffsets(type)) {
+    return;
+  }
+  switch (type.InternalType()) {
+    case PhysicalType::VARCHAR: {
+      UnifiedVectorFormat format;
+      input.ToUnifiedFormat(format);
+      auto data = UnifiedVectorFormat::GetData<string_t>(format);
+      for (idx_t i = from; i < to; i++) {
+        auto source = format.sel->get_index(i);
+        if (format.validity.RowIsValid(source)) {
+          usage[i - from] += data[source].GetSize();
+        }
+      }
+      break;
+    }
+    case PhysicalType::LIST: {
+      UnifiedVectorFormat format;
+      input.ToUnifiedFormat(format);
+      auto entries = UnifiedVectorFormat::GetData<list_entry_t>(format);
+      auto& child = ListVector::GetChild(input);
+      const bool child_offsets = HasOffsets(child.GetType());
+      vector<sel_t> child_indices;
+      for (idx_t i = from; i < to; i++) {
+        auto source = format.sel->get_index(i);
+        if (!format.validity.RowIsValid(source)) {
+          continue;
+        }
+        usage[i - from] += entries[source].length;
+        for (idx_t k = 0; child_offsets && k < entries[source].length; k++) {
+          child_indices.push_back(UnsafeNumericCast<sel_t>(entries[source].offset + k));
+        }
+      }
+      if (child_indices.empty()) {
+        break;
+      }
+      SelectionVector child_sel(child_indices.data(), child_indices.size());
+      Vector child_copy(child.GetType());
+      child_copy.Slice(child, child_sel, child_indices.size());
+      vector<idx_t> child_usage(child_indices.size(), 0);
+      AddOffsetUsage(child_copy, 0, child_indices.size(), child_usage.data());
+      idx_t k = 0;
+      for (idx_t i = from; i < to; i++) {
+        auto source = format.sel->get_index(i);
+        if (!format.validity.RowIsValid(source)) {
+          continue;
+        }
+        for (const auto end = k + entries[source].length; k < end; k++) {
+          usage[i - from] += child_usage[k];
+        }
+      }
+      break;
+    }
+    case PhysicalType::ARRAY: {
+      input.Flatten();
+      const auto array_size = ArrayType::GetSize(type);
+      vector<idx_t> child_usage((to - from) * array_size, 0);
+      AddOffsetUsage(ArrayVector::GetChild(input), from * array_size, to * array_size,
+                     child_usage.data());
+      for (idx_t k = 0; k < child_usage.size(); k++) {
+        usage[k / array_size] += child_usage[k];
+      }
+      break;
+    }
+    case PhysicalType::STRUCT:
+      for (auto& child : StructVector::GetEntries(input)) {
+        AddOffsetUsage(child, from, to, usage);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void GetOffsetUsage(DataChunk& chunk, vector<idx_t>& usage) {
+  usage.assign(chunk.size(), 0);
+  for (auto& column : chunk.data) {
+    AddOffsetUsage(column, 0, chunk.size(), usage.data());
+  }
 }
 
 namespace {
