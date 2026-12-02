@@ -42,6 +42,10 @@ struct ArrowStreamWriter {
 
   unique_ptr<ColumnDataCollectionSerializer> NewSerializer() const;
 
+  //! One serializer per record batch, cut so that no 32-bit offset overflows
+  vector<unique_ptr<ColumnDataCollectionSerializer>> SerializeBatches(
+      const ColumnDataCollection& buffer) const;
+
   void Flush(ColumnDataCollectionSerializer& serializer);
 
   void Finalize();

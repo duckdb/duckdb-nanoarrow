@@ -8,6 +8,7 @@
 #pragma once
 
 #include "arrow_batch_stats.h"
+#include "duckdb/common/arrow/arrow_appender.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/async_file_writer.hpp"
@@ -20,8 +21,6 @@
 #include "nanoarrow_errors.hpp"
 
 namespace duckdb {
-class ArrowAppender;
-
 namespace ext_nanoarrow {
 
 class ColumnDataCollectionSerializer {
@@ -39,7 +38,10 @@ class ColumnDataCollectionSerializer {
 
   idx_t Serialize(ArrowAppender& appender);
 
-  idx_t Serialize(const ColumnDataCollection& buffer);
+  //! Adds rows [from, to) of the chunk to the record batch that Serialize() encodes
+  void Append(DataChunk& chunk, idx_t from, idx_t to, idx_t capacity);
+
+  idx_t Serialize();
 
   ArrowIpcFileBlock Flush(BufferedFileWriter& writer);
   //! Hands the message to the async writer, which frees it once written
@@ -60,12 +62,16 @@ class ColumnDataCollectionSerializer {
   bool track_body_size;
   ArrowBatchMeasure batch_measure{};
   unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>> extension_types;
+  unique_ptr<ArrowAppender> appender;
   nanoarrow::ipc::UniqueEncoder encoder;
   nanoarrow::UniqueArrayView chunk_view;
   nanoarrow::UniqueBuffer header;
   nanoarrow::UniqueBuffer body;
   ArrowError error{};
 };
+
+//! usage[i]: the string bytes plus list elements of row i, nested values included
+void GetOffsetUsage(DataChunk& chunk, vector<idx_t>& usage);
 
 // The writer does not emit dictionary messages or support view layouts
 nanoarrow::UniqueSchema CreateArrowIpcSchema(const vector<LogicalType>& types,

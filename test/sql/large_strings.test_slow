@@ -1,0 +1,66 @@
+# name: test/sql/large_strings.test_slow
+# description: A row group whose strings or list elements pass 2^31 - 1 is written as several record batches
+# group: [sql]
+
+require nanoarrow
+
+require nothreadsan
+
+require ram 16GB
+
+foreach format arrow arrows
+
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i, repeat('x', 4194304) AS s FROM range(600) t(i)) TO '{TEST_DIR}/large_strings.{format}' (FORMAT {format}, CHUNK_SIZE 2048, RETURN_STATS)) SELECT * FROM s
+
+query II
+SELECT count, extra_info['record_batch_count']::UBIGINT FROM stats
+----
+600	2
+
+query IIII
+SELECT count(*), sum(i), sum(length(s)), min(length(s)) FROM read_arrow('{TEST_DIR}/large_strings.{format}')
+----
+600	179700	2516582400	4194304
+
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i, [repeat('x', 4194304)] AS l FROM range(600) t(i)) TO '{TEST_DIR}/large_strings.{format}' (FORMAT {format}, CHUNK_SIZE 2048, RETURN_STATS)) SELECT * FROM s
+
+query II
+SELECT count, extra_info['record_batch_count']::UBIGINT FROM stats
+----
+600	2
+
+query III
+SELECT count(*), sum(i), sum(length(l[1])) FROM read_arrow('{TEST_DIR}/large_strings.{format}')
+----
+600	179700	2516582400
+
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i, {'s': repeat('x', 4194304)} AS t FROM range(600) t(i)) TO '{TEST_DIR}/large_strings.{format}' (FORMAT {format}, CHUNK_SIZE 2048, RETURN_STATS)) SELECT * FROM s
+
+query II
+SELECT count, extra_info['record_batch_count']::UBIGINT FROM stats
+----
+600	2
+
+query III
+SELECT count(*), sum(i), sum(length(t.s)) FROM read_arrow('{TEST_DIR}/large_strings.{format}')
+----
+600	179700	2516582400
+
+statement ok
+SET arrow_large_buffer_size = true
+
+statement ok
+CREATE OR REPLACE TABLE stats AS WITH s AS (COPY (SELECT i, repeat('x', 4194304) AS s FROM range(600) t(i)) TO '{TEST_DIR}/large_strings.{format}' (FORMAT {format}, CHUNK_SIZE 2048, RETURN_STATS)) SELECT * FROM s
+
+query II
+SELECT count, extra_info['record_batch_count']::UBIGINT FROM stats
+----
+600	1
+
+statement ok
+RESET arrow_large_buffer_size
+
+endloop

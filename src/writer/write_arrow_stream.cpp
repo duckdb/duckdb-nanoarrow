@@ -251,7 +251,7 @@ idx_t ArrowWriteFileSizeBytes(GlobalFunctionData& gstate) {
 }
 
 struct ArrowWriteBatchData : public PreparedBatchData {
-  unique_ptr<ColumnDataCollectionSerializer> serializer;
+  vector<unique_ptr<ColumnDataCollectionSerializer>> serializers;
 };
 
 // Batch preparation runs concurrently and only reads the shared schema.
@@ -261,8 +261,7 @@ unique_ptr<PreparedBatchData> ArrowWritePrepareBatch(
   auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
 
   auto batch = make_uniq<ArrowWriteBatchData>();
-  batch->serializer = global_state.writer->NewSerializer();
-  batch->serializer->Serialize(*collection);
+  batch->serializers = global_state.writer->SerializeBatches(*collection);
   collection->Reset();
 
   return std::move(batch);
@@ -272,7 +271,9 @@ void ArrowWriteFlushBatch(ClientContext& context, FunctionData& bind_data,
                           GlobalFunctionData& gstate, PreparedBatchData& batch_p) {
   auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
   auto& batch = batch_p.Cast<ArrowWriteBatchData>();
-  global_state.writer->Flush(*batch.serializer);
+  for (auto& serializer : batch.serializers) {
+    global_state.writer->Flush(*serializer);
+  }
 }
 
 }  // namespace

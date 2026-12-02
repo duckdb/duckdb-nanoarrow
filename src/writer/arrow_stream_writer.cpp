@@ -196,6 +196,42 @@ unique_ptr<ColumnDataCollectionSerializer> ArrowStreamWriter::NewSerializer() co
   return serializer;
 }
 
+vector<unique_ptr<ColumnDataCollectionSerializer>> ArrowStreamWriter::SerializeBatches(
+    const ColumnDataCollection& buffer) const {
+  vector<unique_ptr<ColumnDataCollectionSerializer>> batches;
+  batches.push_back(NewSerializer());
+  const auto max_usage = NumericCast<idx_t>(NumericLimits<int32_t>::Maximum());
+  const bool regular_offsets = options.arrow_offset_size == ArrowOffsetSize::REGULAR;
+  vector<idx_t> usage;
+  idx_t batch_usage = 0;
+  idx_t batch_rows = 0;
+  for (auto& chunk : buffer.Chunks()) {
+    idx_t from = 0;
+    if (regular_offsets) {
+      GetOffsetUsage(chunk, usage);
+      for (idx_t row = 0; row < chunk.size(); row++) {
+        if (batch_rows > 0 && batch_usage + usage[row] > max_usage) {
+          if (row > from) {
+            batches.back()->Append(chunk, from, row, buffer.Count());
+          }
+          batches.back()->Serialize();
+          batches.push_back(NewSerializer());
+          from = row;
+          batch_usage = 0;
+          batch_rows = 0;
+        }
+        batch_usage += usage[row];
+        batch_rows++;
+      }
+    }
+    if (chunk.size() > from) {
+      batches.back()->Append(chunk, from, chunk.size(), buffer.Count());
+    }
+  }
+  batches.back()->Serialize();
+  return batches;
+}
+
 void ArrowStreamWriter::Flush(ColumnDataCollectionSerializer& serializer) {
   lock_guard<mutex> guard(lock);
   auto block = WriteMessage(serializer);
