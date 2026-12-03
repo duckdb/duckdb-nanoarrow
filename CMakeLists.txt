@@ -49,40 +49,36 @@ foreach(nanoarrow_ipc_target nanoarrow_ipc_static nanoarrow_ipc_shared)
   endif()
 endforeach()
 
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
-set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
-
 project(${TARGET_NAME})
+
+# The extension is written against DuckDB's stable C++ API only: it includes nothing but
+# duckdb_cpp.hpp (and duckdb_cpp_extension.hpp for its entrypoint), and links the C++ API
+# archive. It does not depend on the internals of the DuckDB it is loaded into.
+set(CMAKE_CXX_STANDARD
+    "17"
+    CACHE STRING "C++ standard to enforce")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 include_directories(src/include)
 
 set(EXTENSION_SOURCES
-    src/file_scanner/arrow_file_scan.cpp
-    src/file_scanner/arrow_multi_file_info.cpp
-    src/ipc/array_stream.cpp
     src/ipc/codecs.cpp
-    src/ipc/stream_factory.cpp
     src/ipc/stream_reader/base_stream_reader.cpp
-    src/ipc/stream_reader/ipc_file_stream_reader.cpp
     src/ipc/stream_reader/ipc_buffer_stream_reader.cpp
-    src/ipc/stream_reader/concurrent_reads.cpp
+    src/ipc/stream_reader/ipc_file_stream_reader.cpp
     src/scanner/arrow_kv_metadata.cpp
     src/scanner/read_arrow.cpp
     src/scanner/scan_arrow_ipc.cpp
     src/nanoarrow_extension.cpp
     src/writer/arrow_stream_writer.cpp
-    src/writer/column_data_collection_serializer.cpp
+    src/writer/ipc_serializer.cpp
     src/writer/write_arrow_stream.cpp
     src/writer/to_arrow_ipc.cpp)
 
-build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
-build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
-
-# Link nanoarrow in both the static library as the loadable extension
-target_link_libraries(${EXTENSION_NAME} nanoarrow::nanoarrow nanoarrow::nanoarrow_ipc)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} nanoarrow::nanoarrow
-                      nanoarrow::nanoarrow_ipc)
-
-install(TARGETS ${EXTENSION_NAME}
-        EXPORT "${DUCKDB_EXPORT_SET}"
-        LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
-        ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
+set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
+target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(${LOADABLE_EXTENSION_NAME}
+                           PRIVATE ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_cpp_api_loadable
+                      nanoarrow::nanoarrow nanoarrow::nanoarrow_ipc)

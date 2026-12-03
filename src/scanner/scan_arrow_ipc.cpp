@@ -1,74 +1,60 @@
-
 #include "table_function/scan_arrow_ipc.hpp"
-#include "ipc/stream_factory.hpp"
-#include "table_function/arrow_ipc_function_data.hpp"
 
-#include "duckdb/function/table/arrow.hpp"
-
-#include "ipc/stream_reader/base_stream_reader.hpp"
-
-#include "duckdb/function/function.hpp"
-#include "duckdb/function/table/arrow.hpp"
-#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/main/config.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-
-namespace duckdb {
+#include "ipc/stream_reader/ipc_buffer_stream_reader.hpp"
+#include "table_function/ipc_scan_common.hpp"
 
 namespace ext_nanoarrow {
 
-struct ScanArrowIPCFunction : ArrowTableFunction {
-  static unique_ptr<FunctionData> ScanArrowIPCBind(ClientContext& context,
-                                                   TableFunctionBindInput& input,
-                                                   vector<LogicalType>& return_types,
-                                                   vector<Identifier>& names) {
-    // Create a vector with all the buffers and their sizes
-    vector<ArrowIPCBuffer> buffers;
-    const auto buffer_ptr_list = ListValue::GetChildren(input.inputs[0]);
-    for (auto& buffer_ptr_struct : buffer_ptr_list) {
-      auto unpacked = StructValue::GetChildren(buffer_ptr_struct);
-      buffers.emplace_back(unpacked[0].GetPointer(), unpacked[1].GetValue<uint64_t>());
-    }
+namespace {
 
-    auto stream_factory = make_shared_ptr<BufferIPCStreamFactory>(context, buffers);
-    auto res = make_uniq<ArrowIPCFunctionData>(std::move(stream_factory));
-    res->IPCFactory().InitReader();
-    res->IPCFactory().GetFileSchema(res->schema_root);
-
-    PopulateArrowTableSchema(context, res->arrow_table, res->schema_root.arrow_schema);
-    names = StringsToIdentifiers(res->arrow_table.GetNames());
-    return_types = res->arrow_table.GetTypes();
-    res->all_types = return_types;
-    if (return_types.empty()) {
-      throw InvalidInputException(
-          "Provided table/dataframe must have at least one column");
-    }
-
-    return std::move(res);
-  }
-
-  static TableFunction Function() {
-    child_list_t<LogicalType> make_buffer_struct_children{{"ptr", LogicalType::POINTER},
-                                                          {"size", LogicalType::UBIGINT}};
-    TableFunction scan_arrow_ipc_func(
-        "scan_arrow_ipc",
-        {LogicalType::LIST(LogicalType::STRUCT(make_buffer_struct_children))},
-        ArrowScanFunction, ScanArrowIPCBind, ArrowScanInitGlobal, ArrowScanInitLocal);
-
-    scan_arrow_ipc_func.cardinality = ArrowScanCardinality;
-    scan_arrow_ipc_func.projection_pushdown = true;
-    scan_arrow_ipc_func.filter_pushdown = false;
-    scan_arrow_ipc_func.filter_prune = false;
-
-    return scan_arrow_ipc_func;
-  }
+struct ScanBindData {
+  std::vector<ArrowIPCBuffer> buffers;
+  std::vector<LogicalType> types;
 };
 
-void ScanArrowIPC::RegisterReadArrowStream(ExtensionLoader& loader) {
-  auto function = ScanArrowIPCFunction::Function();
-  loader.RegisterFunction(function);
+void ScanBind(TableFunction::BindInput& input) {
+  auto bind = std::make_unique<ScanBindData>();
+  auto buffers = input.GetConstantArgument(0);
+  if (buffers.IsNull()) {
+    throw InvalidInputException("scan_arrow_ipc: the list of buffers cannot be NULL");
+  }
+  for (idx_t i = 0; i < buffers.GetChildCount(); i++) {
+    auto buffer = buffers.GetChild(i);
+    if (buffer.IsNull()) {
+      throw InvalidInputException("scan_arrow_ipc: a buffer cannot be NULL");
+    }
+    bind->buffers.emplace_back(buffer.GetChild(0).Get<uint64_t>(),
+                               buffer.GetChild(1).Get<uint64_t>());
+  }
+
+  IPCBufferStreamReader reader(bind->buffers);
+  bind->types = DeclareColumns(input, reader);
+  input.SetBindData<ScanBindData>(std::move(*bind));
+}
+
+void ScanInitGlobal(TableFunction::InitGlobalInput& input) {
+  auto& bind = input.GetBindData<ScanBindData>();
+  input.SetGlobalState<IpcScanGlobalState>(
+      std::make_unique<IPCBufferStreamReader>(bind.buffers), ProjectionOf(input));
+}
+
+void ScanInitLocal(TableFunction::InitLocalInput& input) {
+  input.SetLocalState<IpcScanLocalState>();
+}
+
+}  // namespace
+
+void ScanArrowIPC::Register(Extension& extension, Factory& factory) {
+  auto function = TableFunction::Create(factory);
+  function.SetName("scan_arrow_ipc");
+  function.GetSignature().AddParameter(
+      "buffers", factory.ParseType("STRUCT(ptr UBIGINT, size UBIGINT)[]"));
+  function.SetBindCallback(ScanBind)
+      .SetInitGlobalCallback(ScanInitGlobal)
+      .SetInitLocalCallback(ScanInitLocal)
+      .SetExecCallback(IpcScanExec)
+      .SetProjectionPushdown(true);
+  extension.Register(function);
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

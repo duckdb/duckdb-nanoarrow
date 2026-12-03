@@ -11,15 +11,10 @@
 #include "nanoarrow/nanoarrow.hpp"
 #include "nanoarrow/nanoarrow_ipc.hpp"
 
-#include "duckdb/common/allocator.hpp"
-#include "duckdb/common/file_system.hpp"
-#include "duckdb/common/serializer/buffered_file_reader.hpp"
+#include "compat.hpp"
 #include "ipc/codecs.hpp"
 #include "nanoarrow_errors.hpp"
 
-#include "table_function/scan_arrow_ipc.hpp"
-
-namespace duckdb {
 namespace ext_nanoarrow {
 
 struct ArrowIpcMessagePrefix {
@@ -31,24 +26,25 @@ struct ArrowIpcMessagePrefix {
 class IPCStreamReader {
  public:
   virtual ~IPCStreamReader() = default;
-  explicit IPCStreamReader(Allocator& allocator)
-      : decoder(NewDuckDBArrowDecoder()), allocator(allocator) {};
+  IPCStreamReader() : decoder(NewDuckDBArrowDecoder()){};
   //! Gets the output schema, which is the file schema with projection pushdown being
   //! considered
   const ArrowSchema* GetOutputSchema();
   //! Gets the next batch
   bool GetNextBatch(ArrowArray* out);
+  //! Ends the stream after an error, so no other reader of it continues mid message
+  void Abort() { finished = true; }
   //! Gets the unique buffer to get the next batch
   virtual nanoarrow::UniqueBuffer GetUniqueBuffer() {
     throw InternalException("IPCStreamReader::GetUniqueBuffer not implemented");
   };
 
   //! Sets the projection pushdown for this reader, by top level column index
-  void SetColumnProjection(const vector<idx_t>& column_indexes);
+  void SetColumnProjection(const std::vector<idx_t>& column_indexes);
   //! Gets the base schema with no projection pushdown
   const ArrowSchema* GetBaseSchema();
 
-  ArrowIpcMessageType ReadNextMessage(vector<ArrowIpcMessageType> expected_types,
+  ArrowIpcMessageType ReadNextMessage(std::vector<ArrowIpcMessageType> expected_types,
                                       bool end_of_stream_ok = true);
   virtual ArrowIpcMessageType ReadNextMessage() {
     throw InternalException("IPCStreamReader::ReadNextMessage not implemented");
@@ -68,6 +64,8 @@ class IPCStreamReader {
   void DecodeSchema();
   //! Takes the schema of the footer the decoder decoded last, which files carry too
   void SchemaFromFooter();
+  //! Called with the base schema as decoded, before the decoder is set up with it
+  virtual void OnBaseSchema(ArrowSchema& schema) {}
   //! Prepares the decoder for batches of the base schema
   void SetSchema(const ArrowIpcDictionaryEncodings& dictionary_encodings);
   //! 2. We decode the message head, if message is finished we return true
@@ -90,15 +88,15 @@ class IPCStreamReader {
   static int64_t CountFields(const ArrowSchema* schema);
 
   //! Keeps unaligned input headers alive in aligned storage for the decoder
-  AllocatedData aligned_header;
+  std::vector<uint8_t> aligned_header;
   ArrowError error{};
   nanoarrow::ipc::UniqueDecoder decoder{};
   //! The dictionaries of the stream, which the claim readers of one file share
-  shared_ptr<nanoarrow::ipc::UniqueDictionaries> dictionaries =
-      make_shared_ptr<nanoarrow::ipc::UniqueDictionaries>();
+  std::shared_ptr<nanoarrow::ipc::UniqueDictionaries> dictionaries =
+      std::make_shared<nanoarrow::ipc::UniqueDictionaries>();
   //! The schema message endianness, which the decoder wipes before every message
   ArrowIpcEndianness stream_endianness = NANOARROW_IPC_ENDIANNESS_UNINITIALIZED;
-  vector<int64_t> projected_fields;
+  std::vector<int64_t> projected_fields;
   nanoarrow::UniqueSchema projected_schema;
   //! Schema without projection applied to it
   nanoarrow::UniqueSchema base_schema;
@@ -107,9 +105,6 @@ class IPCStreamReader {
   data_ptr_t cur_ptr{};
   int64_t cur_size{};
 
-  //! Allocator used to allocate buffers with decoded arrow information
-  Allocator& allocator;
-
   bool finished{false};
 
   ArrowIpcMessagePrefix message_prefix{};
@@ -117,4 +112,3 @@ class IPCStreamReader {
 };
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

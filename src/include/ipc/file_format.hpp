@@ -1,8 +1,7 @@
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
+#include "compat.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
 // Files start with the magic padded to eight bytes and end with the bare magic
@@ -15,4 +14,3 @@ static_assert(sizeof(kArrowIPCFileMagic) == kArrowIPCFileHeaderSize,
 constexpr idx_t kArrowIPCFileFooterTailSize = sizeof(int32_t) + kArrowIPCFileMagicSize;
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

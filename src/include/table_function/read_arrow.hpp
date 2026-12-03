@@ -1,23 +1,12 @@
-//===----------------------------------------------------------------------===//
-//                         DuckDB - nanoarrow
-//
-// table_function/read_arrow.hpp
-//
-//
-//===----------------------------------------------------------------------===//
-
 #pragma once
 
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "compat.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
-TableFunction ReadArrowStreamFunction();
-
-void RegisterReadArrowStream(ExtensionLoader& loader);
+struct ReadArrow {
+  //! Registers read_arrow and the replacement scan for .arrow and .arrows files
+  static void Register(Extension& extension, Factory& factory);
+};
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

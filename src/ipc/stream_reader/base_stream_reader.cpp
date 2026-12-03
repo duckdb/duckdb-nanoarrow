@@ -1,9 +1,36 @@
 #include "ipc/stream_reader/base_stream_reader.hpp"
 #include <cinttypes>
 #include <iostream>
+#include <limits>
+#include <sstream>
 
-namespace duckdb {
 namespace ext_nanoarrow {
+
+namespace {
+
+//! Whether nanoarrow can size the buffers of a view without its int64 arithmetic wrapping
+bool LengthFits(const ArrowArrayView& view) {
+  // Validation multiplies the length by each buffer width and by the fixed list size
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max() - 8;
+  for (int i = 0; i < NANOARROW_MAX_FIXED_BUFFERS; i++) {
+    const auto bits = view.layout.element_size_bits[i];
+    if (bits > 0 && view.length > kMax / bits) {
+      return false;
+    }
+  }
+  const auto children = view.layout.child_size_elements;
+  if (children > 0 && view.length > kMax / children) {
+    return false;
+  }
+  for (int64_t i = 0; i < view.n_children; i++) {
+    if (!LengthFits(*view.children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 const ArrowSchema* IPCStreamReader::GetBaseSchema() {
   if (base_schema->release) {
@@ -31,6 +58,7 @@ void IPCStreamReader::SchemaFromFooter() {
 }
 
 void IPCStreamReader::SetSchema(const ArrowIpcDictionaryEncodings& dictionary_encodings) {
+  OnBaseSchema(*base_schema.get());
   if (decoder->feature_flags & NANOARROW_IPC_FEATURE_DICTIONARY_REPLACEMENT) {
     throw IOException("This stream uses unsupported feature DICTIONARY_REPLACEMENT");
   }
@@ -102,6 +130,17 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   }
 
   struct ArrowBufferView body_view = AllocatedDataView(cur_ptr, cur_size);
+  {
+    // A header can claim lengths that wrap the validation arithmetic, which would then
+    // accept buffers that are too small
+    ArrowArrayView* view = nullptr;
+    THROW_NOT_OK(IOException, &error,
+                 ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+                     decoder.get(), body_view, -1, dictionaries->get(), &view, &error));
+    if (!LengthFits(*view)) {
+      throw IOException("Arrow IPC record batch length is too large");
+    }
+  }
   nanoarrow::UniqueBuffer body_shared = GetUniqueBuffer();
   nanoarrow::UniqueBuffer shared;
   NANOARROW_THROW_NOT_OK(ArrowSharedBufferInit(shared.get(), body_shared.get()));
@@ -129,7 +168,6 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
       }
     }
 
-    D_ASSERT(array->n_children > 0);
     array->length = array->children[0]->length;
     array->null_count = 0;
   } else if (thread_safe_shared) {
@@ -148,7 +186,7 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   return true;
 }
 
-void IPCStreamReader::SetColumnProjection(const vector<idx_t>& column_indexes) {
+void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_indexes) {
   if (column_indexes.empty()) {
     throw InternalException("Can't request zero fields projected from IpcStreamReader");
   }
@@ -159,10 +197,10 @@ void IPCStreamReader::SetColumnProjection(const vector<idx_t>& column_indexes) {
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
   NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(
-      schema.get(), UnsafeNumericCast<int64_t>(column_indexes.size())));
+      schema.get(), static_cast<int64_t>(column_indexes.size())));
 
   // The decoder addresses a field by its index in a depth first walk of the schema
-  vector<int64_t> flat_field_indexes;
+  std::vector<int64_t> flat_field_indexes;
   int64_t field_count = 0;
   for (int64_t i = 0; i < base_schema->n_children; i++) {
     flat_field_indexes.push_back(field_count);
@@ -198,11 +236,11 @@ idx_t IPCStreamReader::DecodeMetadata() {
 bool IPCStreamReader::DecodeHeaderBuffer(ArrowBufferView header) {
   // FlatBuffer verification requires alignment, which sliced input buffers may lack.
   if (reinterpret_cast<uintptr_t>(header.data.data) % alignof(uint64_t) != 0) {
-    if (aligned_header.GetSize() < static_cast<idx_t>(header.size_bytes)) {
-      aligned_header = allocator.Allocate(header.size_bytes);
+    if (aligned_header.size() < static_cast<size_t>(header.size_bytes)) {
+      aligned_header.resize(static_cast<size_t>(header.size_bytes));
     }
-    std::memcpy(aligned_header.get(), header.data.data, header.size_bytes);
-    header.data.data = aligned_header.get();
+    std::memcpy(aligned_header.data(), header.data.data, header.size_bytes);
+    header.data.data = aligned_header.data();
   }
   auto status = ArrowIpcDecoderVerifyHeader(decoder.get(), header, &error);
   if (status == ENODATA) {
@@ -228,7 +266,7 @@ ArrowIpcMessageType IPCStreamReader::DecodeMessage() {
 }
 
 ArrowIpcMessageType IPCStreamReader::ReadNextMessage(
-    vector<ArrowIpcMessageType> expected_types, bool end_of_stream_ok) {
+    std::vector<ArrowIpcMessageType> expected_types, bool end_of_stream_ok) {
   ArrowIpcMessageType actual_type = ReadNextMessage();
   if (end_of_stream_ok && actual_type == NANOARROW_IPC_MESSAGE_TYPE_UNINITIALIZED) {
     return actual_type;
@@ -249,14 +287,14 @@ ArrowIpcMessageType IPCStreamReader::ReadNextMessage(
     expected_types_label << MessageTypeString(expected_types[i]);
   }
 
-  string actual_type_label;
+  std::string actual_type_label;
   if (actual_type == NANOARROW_IPC_MESSAGE_TYPE_UNINITIALIZED) {
     actual_type_label = "end of stream";
   } else {
     actual_type_label = MessageTypeString(actual_type);
   }
 
-  throw IOException(string("Expected ") + expected_types_label.str() +
+  throw IOException(std::string("Expected ") + expected_types_label.str() +
                     " Arrow IPC message but got " + actual_type_label);
 }
 
@@ -295,4 +333,3 @@ const char* IPCStreamReader::MessageTypeString(ArrowIpcMessageType message_type)
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

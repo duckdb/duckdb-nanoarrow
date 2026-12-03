@@ -4,9 +4,7 @@
 duckdb_extension_load(nanoarrow
                       SOURCE_DIR
                       ${CMAKE_CURRENT_LIST_DIR}
-                      LOAD_TESTS
-                      LINKED_LIBS
-                      "../../_deps/nanoarrow-build/lib*.a")
+                      LOAD_TESTS)
 
 # Any extra extensions that should be built
 # e.g.: duckdb_extension_load(json)

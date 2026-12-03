@@ -10,8 +10,13 @@
 
 #include "ipc/stream_reader/base_stream_reader.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
+
+struct ArrowIPCBuffer {
+  ArrowIPCBuffer(const uint64_t ptr, const uint64_t size) : ptr(ptr), size(size){};
+  uint64_t ptr;
+  uint64_t size;
+};
 
 struct IPCBuffer {
   idx_t pos = 0;
@@ -22,7 +27,7 @@ struct IPCBuffer {
 //! Buffer Stream
 class IPCBufferStreamReader final : public IPCStreamReader {
  public:
-  IPCBufferStreamReader(vector<ArrowIPCBuffer> buffers, Allocator& allocator);
+  IPCBufferStreamReader(std::vector<ArrowIPCBuffer> buffers);
 
   ArrowIpcMessageType ReadNextMessage() override;
 
@@ -31,7 +36,7 @@ class IPCBufferStreamReader final : public IPCStreamReader {
   bool DecodeHeader(idx_t message_header_size) override;
   void DecodeBody() override;
   nanoarrow::UniqueBuffer GetUniqueBuffer() override;
-  vector<ArrowIPCBuffer> buffers;
+  std::vector<ArrowIPCBuffer> buffers;
   idx_t cur_idx = 0;
   IPCBuffer header;
   IPCBuffer body;
@@ -40,4 +45,3 @@ class IPCBufferStreamReader final : public IPCStreamReader {
 };
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

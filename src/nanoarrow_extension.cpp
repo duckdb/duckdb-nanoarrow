@@ -1,60 +1,41 @@
-#include "nanoarrow_extension.hpp"
+#include "duckdb_cpp_extension.hpp"
 
-#include <string>
-#include "writer/to_arrow_ipc.hpp"
-
-#include "duckdb/function/scalar_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-
-#include "nanoarrow/nanoarrow.hpp"
-
+#include "compat.hpp"
 #include "table_function/arrow_kv_metadata.hpp"
 #include "table_function/read_arrow.hpp"
 #include "table_function/scan_arrow_ipc.hpp"
 #include "write_arrow_stream.hpp"
+#include "writer/to_arrow_ipc.hpp"
 
-namespace duckdb {
+#include "nanoarrow/nanoarrow.h"
 
 namespace {
 
-struct NanoarrowVersion {
-  static void Register(ExtensionLoader& loader) {
-    auto fn = ScalarFunction("nanoarrow_version", {}, LogicalType::VARCHAR, ExecuteFn);
-    loader.RegisterFunction(fn);
+void NanoarrowVersion(duckdb::cxx::ScalarFunction::ExecInput& input) {
+  auto result = input.GetResult();
+  const auto count = input.GetRowCount();
+  for (idx_t i = 0; i < count; i++) {
+    result.AssignString(i, std::string(ArrowNanoarrowVersion()));
   }
-
-  static void ExecuteFn(DataChunk& args, ExpressionState& state, Vector& result) {
-    result.SetValue(0, StringVector::AddString(result, ArrowNanoarrowVersion()));
-    result.SetVectorType(VectorType::CONSTANT_VECTOR);
-  }
-};
-
-void LoadInternal(ExtensionLoader& loader) {
-  NanoarrowVersion::Register(loader);
-  ext_nanoarrow::RegisterReadArrowStream(loader);
-  ext_nanoarrow::RegisterArrowKvMetadata(loader);
-  ext_nanoarrow::RegisterArrowStreamCopyFunction(loader);
-
-  ext_nanoarrow::ScanArrowIPC::RegisterReadArrowStream(loader);
-  ext_nanoarrow::ToArrowIPCFunction::RegisterToIPCFunction(loader);
+  result.SetSize(count);
 }
 
 }  // namespace
 
-void NanoarrowExtension::Load(ExtensionLoader& loader) { LoadInternal(loader); }
+DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension& extension,
+                                duckdb::cxx::Context& context) {
+  using namespace duckdb::cxx;
+  auto& factory = context.GetFactory();
 
-std::string NanoarrowExtension::Name() { return "nanoarrow"; }
+  auto version = ScalarFunction::Create(factory);
+  version.SetName("nanoarrow_version");
+  version.GetSignature().SetReturnType(factory.ParseType("VARCHAR"));
+  version.SetExecCallback(NanoarrowVersion);
+  extension.Register(version);
 
-std::string NanoarrowExtension::Version() const {
-#ifdef EXT_VERSION_NANOARROW
-  return EXT_VERSION_NANOARROW;
-#else
-  return "";
-#endif
-}
-
-}  // namespace duckdb
-
-extern "C" {
-DUCKDB_CPP_EXTENSION_ENTRY(nanoarrow, loader) { duckdb::LoadInternal(loader); }
+  ext_nanoarrow::ToArrowIPCFunction::Register(extension, factory);
+  ext_nanoarrow::ScanArrowIPC::Register(extension, factory);
+  ext_nanoarrow::ReadArrow::Register(extension, factory);
+  ext_nanoarrow::ArrowKvMetadata::Register(extension, factory);
+  ext_nanoarrow::ArrowStreamCopy::Register(extension, factory);
 }

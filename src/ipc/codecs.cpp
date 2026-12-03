@@ -1,16 +1,12 @@
 #include "ipc/codecs.hpp"
 
-#include "duckdb/common/exception.hpp"
-#include "duckdb/common/exception/binder_exception.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "nanoarrow_errors.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
-static ArrowIpcCompressionType ParseArrowIpcCompressionType(const string& name) {
+static ArrowIpcCompressionType ParseArrowIpcCompressionType(const std::string& name) {
   // Accept the spellings DuckDB users know from other COPY formats on top of nanoarrow's
-  auto lname = StringUtil::Lower(name);
+  auto lname = Lower(name);
   if (lname == "uncompressed") {
     lname = "none";
   } else if (lname == "lz4_frame") {
@@ -23,16 +19,17 @@ static ArrowIpcCompressionType ParseArrowIpcCompressionType(const string& name) 
     throw BinderException(
         "Unsupported compression type \"%s\" for Arrow IPC, expected one of "
         "'uncompressed', 'zstd' or 'lz4'",
-        name);
+        name.c_str());
   }
   return type;
 }
 
-bool ArrowIpcCompressionOptions::TrySetOption(const string& name, const Value& value) {
-  if (StringUtil::CIEquals(name, "compression")) {
-    type = ParseArrowIpcCompressionType(value.ToString());
-  } else if (StringUtil::CIEquals(name, "compression_level")) {
-    level = value.GetValue<int64_t>();
+bool ArrowIpcCompressionOptions::TrySetOption(const std::string& name,
+                                              const Value& value) {
+  if (CIEquals(name, "compression")) {
+    type = ParseArrowIpcCompressionType(std::string(value.Get<varchar_t>().view()));
+  } else if (CIEquals(name, "compression_level")) {
+    level = value.Get<int64_t>();
     level_set = true;
   } else {
     return false;
@@ -76,4 +73,3 @@ void SetArrowIpcEncoderCompression(ArrowIpcEncoder& encoder,
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

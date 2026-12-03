@@ -8,11 +8,9 @@
 
 #pragma once
 
-#include "duckdb/common/common.hpp"
-#include "duckdb/common/types/value.hpp"
+#include "compat.hpp"
 #include "nanoarrow/nanoarrow_ipc.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
 //! How the bodies of RecordBatch messages are compressed when writing Arrow IPC
@@ -22,8 +20,9 @@ struct ArrowIpcCompressionOptions {
   int64_t level = NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT;
   bool level_set = false;
 
-  //! Applies a COMPRESSION or COMPRESSION_LEVEL option, returns false for any other name
-  bool TrySetOption(const string& name, const Value& value);
+  //! Applies a COMPRESSION (VARCHAR) or COMPRESSION_LEVEL (BIGINT) option, false for any
+  //! other name
+  bool TrySetOption(const std::string& name, const Value& value);
   //! Throws a BinderException if the level does not fit the codec, call once all are set
   void Validate() const;
 };
@@ -36,4 +35,3 @@ void SetArrowIpcEncoderCompression(ArrowIpcEncoder& encoder,
                                    const ArrowIpcCompressionOptions& options);
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

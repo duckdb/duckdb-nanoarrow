@@ -1,95 +1,70 @@
-//===----------------------------------------------------------------------===//
-//                         DuckDB - nanoarrow
-//
-// writer/arrow_stream_writer.hpp
-//
-//
-//===----------------------------------------------------------------------===//
-
 #pragma once
-#include "duckdb/common/atomic.hpp"
-#include "duckdb/common/mutex.hpp"
-#include "duckdb/function/copy_function.hpp"
-#include "duckdb/main/client_context.hpp"
-#include "writer/column_data_collection_serializer.hpp"
 
-namespace duckdb {
+#include <mutex>
+
+#include "arrow_batch_stats.h"
+#include "compat.hpp"
+#include "ipc/codecs.hpp"
+#include "nanoarrow/nanoarrow_ipc.hpp"
+#include "writer/ipc_serializer.hpp"
+
 namespace ext_nanoarrow {
 
 struct ArrowFieldMetadata {
   idx_t column_index;
-  vector<pair<string, string>> metadata;
+  std::vector<std::pair<std::string, std::string>> metadata;
 };
 
-struct ArrowStreamWriter {
-  ArrowStreamWriter(const ClientProperties& options, FileSystem& fs,
-                    const string& file_path, const vector<LogicalType>& logical_types,
-                    const ArrowSchema& schema,
-                    const vector<pair<string, string>>& metadata,
-                    const vector<ArrowFieldMetadata>& field_metadata,
-                    const ArrowIpcCompressionOptions& compression, bool file_format,
+//! The serialized form of one record batch
+struct IpcMessage {
+  nanoarrow::UniqueBuffer header;
+  nanoarrow::UniqueBuffer body;
+  ArrowBatchMeasure measure{};
+};
+
+//! Writes an Arrow IPC stream, or file when asked, to one output
+class ArrowStreamWriter {
+ public:
+  ArrowStreamWriter(FileHandle handle, nanoarrow::UniqueSchema schema,
+                    ArrowIpcCompressionOptions compression, bool file_format,
                     bool size_metadata);
 
-  //! Removes the output when Finalize did not run, as parquet and csv writers do
-  ~ArrowStreamWriter();
-
-  void InitSchema(const ArrowSchema& schema, const vector<pair<string, string>>& metadata,
-                  const vector<ArrowFieldMetadata>& field_metadata);
-
-  void InitOutputFile(FileSystem& fs, const string& file_path);
-
   void WriteSchema();
-
-  unique_ptr<ColumnDataCollectionSerializer> NewSerializer() const;
-
-  void Flush(ColumnDataCollectionSerializer& serializer);
-
+  //! Appends one serialized record batch, batches arrive in the order of the output
+  void Flush(const IpcMessage& message);
   void Finalize();
 
-  idx_t NumberOfRowGroups() const;
+  idx_t RowGroupCount() const { return row_group_count; }
+  idx_t FileSize() const { return total_written; }
 
-  idx_t FileSize() const;
+  static bool IsSizeMetadataKey(const std::string& key);
 
-  static bool IsSizeMetadataKey(const string& key);
-
+  static void SetSchemaMetadata(
+      ArrowSchema* schema,
+      const std::vector<std::pair<std::string, std::string>>& metadata);
   //! Describes the type of every field, nested children included, under the
   //! <type_metadata_namespace>:type keys
-  static void SetTypeMetadata(ArrowSchema& schema, const vector<LogicalType>& types,
-                              const string& type_metadata_namespace);
-  static bool IsTypeMetadataKey(const string& key, const string& type_metadata_namespace);
-  //! Fills the statistics RETURN_STATS reports for this file once it is finalized
-  void SetWrittenStatistics(CopyFunctionFileStatistics& statistics);
+  static void SetTypeMetadata(ArrowSchema& schema, const std::vector<LogicalType>& types,
+                              const std::string& type_metadata_namespace);
+  static bool IsTypeMetadataKey(const std::string& key,
+                                const std::string& type_metadata_namespace);
 
  private:
-  void WriteFooter();
-  //! Appends to whichever writer the output uses
-  void WriteBytes(const_data_ptr_t data, idx_t size);
-  ArrowIpcFileBlock WriteMessage(ColumnDataCollectionSerializer& serializer);
-  idx_t TotalWritten() const;
+  void WriteBytes(const void* data, idx_t size);
+  ArrowIpcFileBlock WriteMessage(const nanoarrow::UniqueBuffer& header,
+                                 const nanoarrow::UniqueBuffer& body);
 
-  ClientProperties options;
-  Allocator& allocator;
+  FileHandle handle;
+  nanoarrow::UniqueSchema schema;
   ArrowIpcCompressionOptions compression;
-  vector<LogicalType> logical_types;
   bool file_format;
   bool size_metadata;
-  mutex lock;
-  //! Writes on the async pool, so a remote output uploads several parts at once
-  unique_ptr<AsyncFileWriter> async_writer;
-  //! Local outputs, and SIZE_METADATA which patches the opening schema in place
-  unique_ptr<BufferedFileWriter> writer;
-  vector<ArrowIpcFileBlock> blocks;
   idx_t schema_message_size = 0;
-  //! Set by RETURN_STATS, which also turns on the per batch accounting below
-  optional_ptr<CopyFunctionFileStatistics> written_stats;
-  //! The record batch totals SIZE_METADATA writes and RETURN_STATS reports
   ArrowBatchStats batch_stats{};
-  Value footer_size_bytes;
-  // Rotation checks read these while another thread may be flushing
-  atomic<idx_t> row_group_count{0};
-  atomic<idx_t> file_size{0};
-  nanoarrow::UniqueSchema schema;
+  std::mutex lock;
+  std::vector<ArrowIpcFileBlock> blocks;
+  idx_t row_group_count = 0;
+  idx_t total_written = 0;
 };
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

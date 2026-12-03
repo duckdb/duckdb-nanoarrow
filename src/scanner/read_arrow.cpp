@@ -1,88 +1,103 @@
 #include "table_function/read_arrow.hpp"
 
-#include <inttypes.h>
-
-#include "file_scanner/arrow_multi_file_info.hpp"
-#include "zstd.h"
-
-#include "duckdb/common/radix.hpp"
-#include "duckdb/common/serializer/buffered_file_reader.hpp"
-#include "duckdb/function/table/arrow.hpp"
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/main/database.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/tableref/table_function_ref.hpp"
-
-#include "nanoarrow/nanoarrow.hpp"
-#include "nanoarrow/nanoarrow_ipc.hpp"
-
-#include "ipc/stream_factory.hpp"
-#include "ipc/stream_reader/base_stream_reader.hpp"
-#include "nanoarrow_errors.hpp"
-#include "table_function/arrow_ipc_function_data.hpp"
-
-// read_arrow() implementation
-//
-// This version uses the ArrowIpcDecoder directly. instead of nanoarrow's
-// ArrowArrayStream wrapper. This lets it use DuckDB's allocator at the
-// expense of a bit more verbosity. Because we can apply the projection
-// it reduces some of the verbosity of the actual DuckDB part (although the
-// ArrayStreamReader from nanoarrow could support a projection, which
-// would handle that too).
-//
-// I like this version better than the simpler one, and there are more parts
-// that could get optimized here (whereas with the array stream version you
-// don't have much control).
-
-namespace duckdb {
+#include "ipc/stream_reader/ipc_file_stream_reader.hpp"
+#include "table_function/ipc_scan_common.hpp"
 
 namespace ext_nanoarrow {
 
-struct ReadArrowStream : ArrowTableFunction {
-  static TableFunction Function() {
-    MultiFileFunction<ArrowMultiFileInfo> read_arrow("read_arrow");
-    read_arrow.projection_pushdown = true;
-    read_arrow.filter_pushdown = false;
-    read_arrow.filter_prune = false;
-    return static_cast<TableFunction>(read_arrow);
-  }
+namespace {
 
-  static unique_ptr<TableRef> ScanReplacement(ClientContext& context,
-                                              ReplacementScanInput& input,
-                                              optional_ptr<ReplacementScanData> data) {
-    auto table_name = ReplacementScan::GetFullPath(input);
-    if (!ReplacementScan::CanReplace(table_name, {"arrows", "arrow"})) {
-      return nullptr;
-    }
+// read_arrow() is a multi file function over a function that reads one file. The
+// multi file function globs and lists files, and maps their columns onto each other.
+constexpr const char* kSingleFileFunction = "read_arrow_single_file";
 
-    auto table_function = make_uniq<TableFunctionRef>();
-    vector<unique_ptr<ParsedExpression>> children;
-    auto table_name_expr = ConstantExpression::String(table_name);
-    children.push_back(std::move(table_name_expr));
-    auto function_expr = make_uniq<FunctionExpression>("read_arrow", std::move(children));
-    table_function->function = std::move(function_expr);
-
-    if (!FileSystem::HasGlob(table_name)) {
-      auto& fs = FileSystem::GetFileSystem(context);
-      table_function->alias = Identifier(fs.ExtractBaseName(table_name));
-    }
-
-    return std::move(table_function);
-  }
+struct SingleFileBindData {
+  //! The path, or the struct of the path and the options to open the file with
+  Value file;
+  std::string path;
 };
 
-TableFunction ReadArrowStreamFunction() { return ReadArrowStream::Function(); }
+std::unique_ptr<IPCFileStreamReader> OpenReader(Context& context, const Value& file,
+                                                const std::string& path) {
+  auto fs = context.GetFileSystem();
+  auto options = fs.CreateOpenOptions();
+  options.SetFlag(FileFlags::READ);
+  options.SetValues(file);
+  return std::make_unique<IPCFileStreamReader>(fs.OpenFile(path, options), path);
+}
 
-void RegisterReadArrowStream(ExtensionLoader& loader) {
-  // Registers the path overload and the list of paths overload, e.g.
-  // ['file_1.arrow','file_2.arrow']
-  loader.RegisterFunction(
-      MultiFileReader::CreateFunctionSet(ReadArrowStream::Function()));
-  auto& config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-  config.replacement_scans.emplace_back(ReadArrowStream::ScanReplacement);
+void SingleFileBind(TableFunction::BindInput& input) {
+  auto file = input.GetConstantArgument(0);
+  if (file.IsNull()) {
+    throw InvalidInputException("read_arrow: the file cannot be NULL");
+  }
+  auto path = GetFilePath(file);
+  auto reader = OpenReader(input.GetContext(), file, path);
+  DeclareColumns(input, *reader);
+  input.SetBindData<SingleFileBindData>(SingleFileBindData{std::move(file), path});
+}
+
+void SingleFileInitGlobal(TableFunction::InitGlobalInput& input) {
+  auto& bind = input.GetBindData<SingleFileBindData>();
+  input.SetGlobalState<IpcScanGlobalState>(
+      OpenReader(input.GetContext(), bind.file, bind.path), ProjectionOf(input));
+}
+
+void SingleFileInitLocal(TableFunction::InitLocalInput& input) {
+  input.SetLocalState<IpcScanLocalState>();
+}
+
+bool IsGlob(const std::string& path) {
+  return path.find_first_of("*?[") != std::string::npos;
+}
+
+bool HasSuffix(const std::string& value, const char* suffix) {
+  const std::string tail(suffix);
+  return value.size() >= tail.size() &&
+         value.compare(value.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+void ScanReplacement(ReplacementScan::Input& input) {
+  auto name = input.GetName();
+  if (name.GetPartCount() != 1) {
+    return;
+  }
+  const std::string path(name.GetName());
+  const auto lower = Lower(path);
+  if (!HasSuffix(lower, ".arrows") && !HasSuffix(lower, ".arrow")) {
+    return;
+  }
+  auto& factory = input.GetContext().GetFactory();
+  input.SetFunctionName("read_arrow");
+  input.AddArgument(Value::Create(factory, varchar_t(path)));
+  if (!IsGlob(path)) {
+    const auto slash = path.find_last_of('/');
+    input.SetAlias(slash == std::string::npos ? path : path.substr(slash + 1));
+  }
+}
+
+}  // namespace
+
+void ReadArrow::Register(Extension& extension, Factory& factory) {
+  auto single = TableFunction::Create(factory);
+  single.SetName(kSingleFileFunction);
+  single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+  single.SetBindCallback(SingleFileBind)
+      .SetInitGlobalCallback(SingleFileInitGlobal)
+      .SetInitLocalCallback(SingleFileInitLocal)
+      .SetExecCallback(IpcScanExec)
+      .SetProjectionPushdown(true);
+  extension.Register(single);
+
+  auto multi = MultiFileFunction::Create(factory);
+  multi.SetName("read_arrow")
+      .SetSingleFileFunction(kSingleFileFunction)
+      .SetReaderType("Arrow");
+  extension.Register(multi);
+
+  auto replacement = ReplacementScan::Create(factory);
+  replacement.SetCallback(ScanReplacement);
+  extension.Register(replacement);
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

@@ -1,0 +1,132 @@
+#pragma once
+
+#include <mutex>
+#include <unordered_set>
+
+#include "compat.hpp"
+#include "ipc/stream_reader/base_stream_reader.hpp"
+
+namespace ext_nanoarrow {
+
+//! Same naming as the engine's arrow scan: empty names become v<index>, duplicates get a
+//! _<n> suffix
+inline std::vector<std::string> ResolveNames(const Schema& resolved) {
+  std::vector<std::string> names;
+  std::unordered_set<std::string> seen;
+  for (idx_t i = 0; i < resolved.GetFieldCount(); i++) {
+    std::string name(resolved.GetFieldName(i));
+    if (name.empty()) {
+      name = "v" + std::to_string(i);
+    }
+    if (seen.count(name)) {
+      auto base = name;
+      idx_t repetition = 1;
+      while (seen.count(name)) {
+        name = base + "_" + std::to_string(repetition++);
+      }
+    }
+    seen.insert(name);
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
+//! Declares the columns of the schema the reader found, returns their types
+inline std::vector<LogicalType> DeclareColumns(TableFunction::BindInput& input,
+                                               IPCStreamReader& reader) {
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(reader.GetOutputSchema(), schema.get()));
+  ArrowImporter importer(input.GetContext(), *schema.get());
+  auto resolved = importer.GetSchema();
+  if (resolved.GetFieldCount() == 0) {
+    throw InvalidInputException("Provided table/dataframe must have at least one column");
+  }
+  auto names = ResolveNames(resolved);
+  std::vector<LogicalType> types;
+  for (idx_t i = 0; i < resolved.GetFieldCount(); i++) {
+    input.AddResultColumn(names[i], resolved.GetFieldType(i));
+    types.push_back(resolved.GetFieldType(i));
+  }
+  return types;
+}
+
+//! The stream is read in order, so the threads take turns decoding the next batch
+struct IpcScanGlobalState {
+  IpcScanGlobalState(std::unique_ptr<IPCStreamReader> reader_p,
+                     const std::vector<idx_t>& projection)
+      : reader(std::move(reader_p)) {
+    if (!projection.empty()) {
+      reader->SetColumnProjection(projection);
+    }
+  }
+
+  std::mutex lock;
+  std::unique_ptr<IPCStreamReader> reader;
+};
+
+struct IpcScanLocalState {
+  nanoarrow::UniqueSchema schema;
+  std::unique_ptr<ArrowImporter> importer;
+  //! Whether the importer holds an array that is not drained yet
+  bool pending = false;
+  //! The chunk the output chunk references, kept alive until the next call
+  std::unique_ptr<DataChunk> current;
+};
+
+inline std::vector<idx_t> ProjectionOf(TableFunction::InitGlobalInput& input) {
+  std::vector<idx_t> projection;
+  for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+    projection.push_back(input.GetColumnIndex(i));
+  }
+  return projection;
+}
+
+inline void IpcScanExec(TableFunction::ExecInput& input) {
+  auto& global = input.GetGlobalState<IpcScanGlobalState>();
+  auto& local = input.GetLocalState<IpcScanLocalState>();
+  auto output = input.GetOutputChunk();
+
+  if (!local.importer) {
+    {
+      std::lock_guard<std::mutex> guard(global.lock);
+      NANOARROW_THROW_NOT_OK(
+          ArrowSchemaDeepCopy(global.reader->GetOutputSchema(), local.schema.get()));
+    }
+    local.importer = std::make_unique<ArrowImporter>(
+        input.GetContext(), *local.schema.get(), output.GetCapacity());
+  }
+  while (true) {
+    if (local.pending) {
+      auto chunk = local.importer->NextChunk();
+      if (chunk) {
+        const auto rows = chunk.GetRowCount();
+        for (idx_t col = 0; col < chunk.GetVectorCount(); col++) {
+          output.GetVector(col).Reference(chunk.GetVector(col));
+        }
+        output.GetVector(0).SetSize(rows);
+        local.current = std::make_unique<DataChunk>(std::move(chunk));
+        return;
+      }
+      local.pending = false;
+    }
+
+    nanoarrow::UniqueArray array;
+    {
+      std::lock_guard<std::mutex> guard(global.lock);
+      try {
+        if (!global.reader->GetNextBatch(array.get())) {
+          return;
+        }
+      } catch (...) {
+        global.reader->Abort();
+        throw;
+      }
+    }
+    // Every batch is converted on its own: flush releases rows that do not fill a chunk
+    local.importer->Append(*array.get(), true, true);
+    array->release = nullptr;
+    local.pending = true;
+  }
+}
+
+}  // namespace ext_nanoarrow
