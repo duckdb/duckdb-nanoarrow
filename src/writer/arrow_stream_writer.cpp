@@ -198,9 +198,10 @@ void ArrowStreamWriter::Finalize() {
     }
     serializer.SerializeFooter(std::move(footer_schema), blocks);
     auto footer = serializer.GetHeader();
-    const auto footer_size = static_cast<int32_t>(footer->size_bytes);
-    WriteBytes(footer->data, static_cast<idx_t>(footer->size_bytes));
-    WriteBytes(&footer_size, sizeof(footer_size));
+    footer_size = static_cast<idx_t>(footer->size_bytes);
+    const auto footer_length = static_cast<int32_t>(footer->size_bytes);
+    WriteBytes(footer->data, footer_size);
+    WriteBytes(&footer_length, sizeof(footer_length));
     WriteBytes(kArrowIPCFileMagic, kArrowIPCFileMagicSize);
   }
   handle.Close();

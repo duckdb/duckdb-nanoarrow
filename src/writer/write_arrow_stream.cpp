@@ -275,6 +275,29 @@ void CopyToFinalize(CopyFunction::CopyToFinalizeInput& input) {
   input.GetInitData<CopyToInitData>().writer->Finalize();
 }
 
+void CopyToStatistics(CopyFunction::CopyToStatisticsInput& input) {
+  const auto& writer = *input.GetInitData<CopyToInitData>().writer;
+  const auto& stats = writer.BatchStats();
+  input.SetRowCount(static_cast<idx_t>(stats.row_count));
+  input.SetFileSize(writer.FileSize());
+  if (writer.HasFooter()) {
+    input.SetFooterSize(writer.FooterSize());
+  }
+  input.SetExtraInfo("record_batch_count", static_cast<idx_t>(stats.record_batch_count));
+  input.SetExtraInfo("total_compressed_size",
+                     static_cast<idx_t>(stats.total_compressed_size));
+  input.SetExtraInfo("total_uncompressed_size",
+                     static_cast<idx_t>(stats.total_uncompressed_size));
+  input.SetExtraInfo("peak_read_memory_bytes",
+                     static_cast<idx_t>(ArrowBatchStatsPeakReadMemoryBytes(&stats)));
+  input.SetExtraInfo("schema_size_bytes", writer.SchemaMessageSize());
+}
+
+void CopyToFileSize(CopyFunction::CopyToFileSizeInput& input) {
+  const auto& writer = *input.GetInitData<CopyToInitData>().writer;
+  input.SetFileSize(writer.RowGroupCount() == 0 ? 0 : writer.FileSize());
+}
+
 // ---------------------------------------------------------------------------
 // COPY FROM
 // ---------------------------------------------------------------------------
@@ -440,6 +463,8 @@ void RegisterCopy(Extension& extension, Factory& factory, const char* name,
       .SetCopyToBatchCallback(CopyToBatch)
       .SetCopyToFlushCallback(CopyToFlush)
       .SetCopyToFinalizeCallback(CopyToFinalize)
+      .SetCopyToStatisticsCallback(CopyToStatistics)
+      .SetCopyToFileSizeCallback(CopyToFileSize)
       .SetCopyFromBindCallback(CopyFromBind)
       .SetCopyFromInitGlobalCallback(CopyFromInitGlobal)
       .SetCopyFromInitLocalCallback(CopyFromInitLocal)

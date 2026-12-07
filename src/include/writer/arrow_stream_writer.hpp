@@ -36,6 +36,10 @@ class ArrowStreamWriter {
 
   idx_t RowGroupCount() const { return row_group_count; }
   idx_t FileSize() const { return total_written; }
+  bool HasFooter() const { return file_format; }
+  idx_t FooterSize() const { return footer_size; }
+  idx_t SchemaMessageSize() const { return schema_message_size; }
+  const ArrowBatchStats& BatchStats() const { return batch_stats; }
 
   static bool IsSizeMetadataKey(const std::string& key);
 
@@ -65,6 +69,7 @@ class ArrowStreamWriter {
   std::vector<ArrowIpcFileBlock> blocks;
   idx_t row_group_count = 0;
   idx_t total_written = 0;
+  idx_t footer_size = 0;
 };
 
 }  // namespace ext_nanoarrow
