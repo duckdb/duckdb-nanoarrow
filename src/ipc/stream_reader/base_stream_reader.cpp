@@ -137,10 +137,10 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
     const std::vector<int64_t> all_fields{-1};
     for (const auto field : HasProjection() ? projected_fields : all_fields) {
       ArrowArrayView* view = nullptr;
-      THROW_NOT_OK(IOException, &error,
-                   ArrowIpcDecoderDecodeArrayViewWithDictionaries(
-                       decoder.get(), body_view, field, dictionaries->get(), &view,
-                       &error));
+      THROW_NOT_OK(
+          IOException, &error,
+          ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+              decoder.get(), body_view, field, dictionaries->get(), &view, &error));
       if (!LengthFits(*view)) {
         throw IOException("Arrow IPC record batch length is too large");
       }

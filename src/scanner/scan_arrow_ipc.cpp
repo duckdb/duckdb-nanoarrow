@@ -35,7 +35,8 @@ void ScanBind(TableFunction::BindInput& input) {
 void ScanInitGlobal(TableFunction::InitGlobalInput& input) {
   auto& bind = input.GetBindData<ScanBindData>();
   input.SetGlobalState<IpcScanGlobalState>(
-      std::make_unique<IPCBufferStreamReader>(bind.buffers), ProjectionOf(input), input.IsRowCountOnly());
+      std::make_unique<IPCBufferStreamReader>(bind.buffers), ProjectionOf(input),
+      input.IsRowCountOnly());
 }
 
 void ScanInitLocal(TableFunction::InitLocalInput& input) {
