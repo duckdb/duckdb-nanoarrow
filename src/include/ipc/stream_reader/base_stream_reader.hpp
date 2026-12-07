@@ -26,7 +26,7 @@ struct ArrowIpcMessagePrefix {
 class IPCStreamReader {
  public:
   virtual ~IPCStreamReader() = default;
-  IPCStreamReader() : decoder(NewDuckDBArrowDecoder()){};
+  IPCStreamReader() : decoder(NewDuckDBArrowDecoder()) {};
   //! Gets the output schema, which is the file schema with projection pushdown being
   //! considered
   const ArrowSchema* GetOutputSchema();
