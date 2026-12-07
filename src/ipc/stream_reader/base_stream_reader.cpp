@@ -133,12 +133,17 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   {
     // A header can claim lengths that wrap the validation arithmetic, which would then
     // accept buffers that are too small
-    ArrowArrayView* view = nullptr;
-    THROW_NOT_OK(IOException, &error,
-                 ArrowIpcDecoderDecodeArrayViewWithDictionaries(
-                     decoder.get(), body_view, -1, dictionaries->get(), &view, &error));
-    if (!LengthFits(*view)) {
-      throw IOException("Arrow IPC record batch length is too large");
+    // Only the projected fields are decoded, the others may not have their buffers
+    const std::vector<int64_t> all_fields{-1};
+    for (const auto field : HasProjection() ? projected_fields : all_fields) {
+      ArrowArrayView* view = nullptr;
+      THROW_NOT_OK(IOException, &error,
+                   ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+                       decoder.get(), body_view, field, dictionaries->get(), &view,
+                       &error));
+      if (!LengthFits(*view)) {
+        throw IOException("Arrow IPC record batch length is too large");
+      }
     }
   }
   nanoarrow::UniqueBuffer body_shared = GetUniqueBuffer();
@@ -186,6 +191,54 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   return true;
 }
 
+namespace {
+
+//! Whether the field or one of its descendants is of a kind whose values are read through
+//! another buffer than its own, so that an unread body does not give valid values
+bool HasIndirection(const ArrowSchema& schema) {
+  if (schema.dictionary) {
+    return true;
+  }
+  ArrowSchemaView view;
+  ArrowError view_error{};
+  if (ArrowSchemaViewInit(&view, &schema, &view_error) != NANOARROW_OK ||
+      view.type == NANOARROW_TYPE_DENSE_UNION ||
+      view.type == NANOARROW_TYPE_SPARSE_UNION ||
+      view.type == NANOARROW_TYPE_RUN_END_ENCODED) {
+    return true;
+  }
+  for (int64_t i = 0; i < schema.n_children; i++) {
+    if (HasIndirection(*schema.children[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasDictionary(const ArrowSchema& schema) {
+  if (schema.dictionary) {
+    return true;
+  }
+  for (int64_t i = 0; i < schema.n_children; i++) {
+    if (HasDictionary(*schema.children[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void IPCStreamReader::SetRowCountOnly() {
+  if (projected_column_indexes.size() != 1) {
+    return;
+  }
+  if (!HasIndirection(*base_schema->children[projected_column_indexes[0]])) {
+    count_without_bodies = true;
+    dictionaries_needed = false;
+  }
+}
+
 void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_indexes) {
   if (column_indexes.empty()) {
     throw InternalException("Can't request zero fields projected from IpcStreamReader");
@@ -193,6 +246,7 @@ void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_index
 
   // Ensure we have a file schema to work with
   GetBaseSchema();
+  bool needs_dictionaries = false;
 
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
@@ -210,10 +264,15 @@ void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_index
   for (idx_t i = 0; i < column_indexes.size(); i++) {
     const auto col_idx = column_indexes[i];
     projected_fields.push_back(flat_field_indexes[col_idx]);
+    projected_column_indexes.push_back(col_idx);
+    if (HasDictionary(*base_schema->children[col_idx])) {
+      needs_dictionaries = true;
+    }
     NANOARROW_THROW_NOT_OK(
         ArrowSchemaDeepCopy(base_schema->children[col_idx], schema->children[i]));
   }
   projected_schema = std::move(schema);
+  dictionaries_needed = needs_dictionaries;
 }
 
 idx_t IPCStreamReader::DecodeMetadata() {

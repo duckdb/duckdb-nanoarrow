@@ -40,7 +40,7 @@ void SingleFileBind(TableFunction::BindInput& input) {
 void SingleFileInitGlobal(TableFunction::InitGlobalInput& input) {
   auto& bind = input.GetBindData<SingleFileBindData>();
   input.SetGlobalState<IpcScanGlobalState>(
-      OpenReader(input.GetContext(), bind.file, bind.path), ProjectionOf(input));
+      OpenReader(input.GetContext(), bind.file, bind.path), ProjectionOf(input), input.IsRowCountOnly());
 }
 
 void SingleFileInitLocal(TableFunction::InitLocalInput& input) {

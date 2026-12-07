@@ -33,6 +33,10 @@ class IPCFileStreamReader final : public IPCStreamReader {
   //! The next message of the footer blocks, reading dictionaries before batches
   ArrowIpcMessageType ReadNextBlock();
   ArrowIpcMessageType ReadNextStreamMessage();
+  //! The byte ranges of the body the projected columns read, merged, or false when the
+  //! body is better read whole
+  bool ProjectedRanges(const_data_ptr_t base, idx_t body_size,
+                       std::vector<std::pair<idx_t, idx_t>>& merged);
   //! Rejects a message part that runs past the end of the file
   void CheckInFile(idx_t size);
 
@@ -44,6 +48,7 @@ class IPCFileStreamReader final : public IPCStreamReader {
   //! The blocks of a trusted footer, the dictionary blocks first, empty without one
   std::vector<ArrowIpcFileBlock> blocks;
   idx_t next_block = 0;
+  idx_t dictionary_block_count = 0;
   bool use_blocks = false;
   std::vector<uint8_t> message_header;
   std::shared_ptr<std::vector<uint8_t>> message_body;

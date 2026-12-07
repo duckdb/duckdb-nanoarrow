@@ -53,10 +53,13 @@ inline std::vector<LogicalType> DeclareColumns(TableFunction::BindInput& input,
 //! The stream is read in order, so the threads take turns decoding the next batch
 struct IpcScanGlobalState {
   IpcScanGlobalState(std::unique_ptr<IPCStreamReader> reader_p,
-                     const std::vector<idx_t>& projection)
+                     const std::vector<idx_t>& projection, bool row_count_only = false)
       : reader(std::move(reader_p)) {
     if (!projection.empty()) {
       reader->SetColumnProjection(projection);
+      if (row_count_only) {
+        reader->SetRowCountOnly();
+      }
     }
   }
 

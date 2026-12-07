@@ -41,6 +41,9 @@ class IPCStreamReader {
 
   //! Sets the projection pushdown for this reader, by top level column index
   void SetColumnProjection(const std::vector<idx_t>& column_indexes);
+  //! Declares that only the row counts of the batches are read, from the single projected
+  //! column, so a body that is not needed to count can stay unread
+  void SetRowCountOnly();
   //! Gets the base schema with no projection pushdown
   const ArrowSchema* GetBaseSchema();
 
@@ -78,6 +81,10 @@ class IPCStreamReader {
   }
 
   bool HasProjection() const;
+  //! Whether the projection only counts rows and its column reads nothing from the body
+  bool CountsWithoutBodies() const { return count_without_bodies; }
+  //! Whether any projected column is dictionary encoded
+  bool DictionariesNeeded() const { return dictionaries_needed; }
   //! Whether the decoder byte swaps buffers, which rewrites them outside the body
   bool NeedsEndianSwap() const;
 
@@ -97,6 +104,9 @@ class IPCStreamReader {
   //! The schema message endianness, which the decoder wipes before every message
   ArrowIpcEndianness stream_endianness = NANOARROW_IPC_ENDIANNESS_UNINITIALIZED;
   std::vector<int64_t> projected_fields;
+  std::vector<idx_t> projected_column_indexes;
+  bool count_without_bodies = false;
+  bool dictionaries_needed = true;
   nanoarrow::UniqueSchema projected_schema;
   //! Schema without projection applied to it
   nanoarrow::UniqueSchema base_schema;
