@@ -54,17 +54,18 @@ inline std::vector<LogicalType> DeclareColumns(TableFunction::BindInput& input,
 struct IpcScanGlobalState {
   IpcScanGlobalState(std::unique_ptr<IPCStreamReader> reader_p,
                      const std::vector<idx_t>& projection, bool row_count_only = false)
-      : reader(std::move(reader_p)) {
-    if (!projection.empty()) {
+      : reader(std::move(reader_p)), row_count_only(row_count_only) {
+    if (row_count_only) {
+      reader->SetRowCountOnly();
+    } else if (!projection.empty()) {
       reader->SetColumnProjection(projection);
-      if (row_count_only) {
-        reader->SetRowCountOnly();
-      }
     }
   }
 
   std::mutex lock;
   std::unique_ptr<IPCStreamReader> reader;
+  //! Whether the query reads no column, so batches are only counted
+  bool row_count_only;
 };
 
 struct IpcScanLocalState {
@@ -74,10 +75,23 @@ struct IpcScanLocalState {
   bool pending = false;
   //! The chunk the output chunk references, kept alive until the next call
   std::unique_ptr<DataChunk> current;
+  //! The rows of the last batch that a row count only scan has yet to report
+  idx_t remaining_rows = 0;
 };
+
+//! Whether the query reads no column, which the scan is told by the empty virtual column
+inline bool IsRowCountOnly(TableFunction::InitGlobalInput& input) {
+  return input.GetColumnCount() == 1 &&
+         TableFunction::IsVirtualColumn(input.GetColumnIndex(0)) &&
+         TableFunction::GetVirtualColumn(input.GetColumnIndex(0)) ==
+             TableFunction::VirtualColumn::EMPTY;
+}
 
 inline std::vector<idx_t> ProjectionOf(TableFunction::InitGlobalInput& input) {
   std::vector<idx_t> projection;
+  if (IsRowCountOnly(input)) {
+    return projection;
+  }
   for (idx_t i = 0; i < input.GetColumnCount(); i++) {
     projection.push_back(input.GetColumnIndex(i));
   }
@@ -88,6 +102,26 @@ inline void IpcScanExec(TableFunction::ExecInput& input) {
   auto& global = input.GetGlobalState<IpcScanGlobalState>();
   auto& local = input.GetLocalState<IpcScanLocalState>();
   auto output = input.GetOutputChunk();
+
+  if (global.row_count_only) {
+    while (local.remaining_rows == 0) {
+      nanoarrow::UniqueArray array;
+      std::lock_guard<std::mutex> guard(global.lock);
+      try {
+        if (!global.reader->GetNextBatch(array.get())) {
+          return;
+        }
+      } catch (...) {
+        global.reader->Abort();
+        throw;
+      }
+      local.remaining_rows = static_cast<idx_t>(array->length);
+    }
+    const auto rows = std::min(local.remaining_rows, output.GetCapacity());
+    output.GetVector(0).SetSize(rows);
+    local.remaining_rows -= rows;
+    return;
+  }
 
   if (!local.importer) {
     {

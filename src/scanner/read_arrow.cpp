@@ -41,7 +41,7 @@ void SingleFileInitGlobal(TableFunction::InitGlobalInput& input) {
   auto& bind = input.GetBindData<SingleFileBindData>();
   input.SetGlobalState<IpcScanGlobalState>(
       OpenReader(input.GetContext(), bind.file, bind.path), ProjectionOf(input),
-      input.IsRowCountOnly());
+      IsRowCountOnly(input));
 }
 
 void SingleFileInitLocal(TableFunction::InitLocalInput& input) {
@@ -87,7 +87,8 @@ void ReadArrow::Register(Extension& extension, Factory& factory) {
       .SetInitGlobalCallback(SingleFileInitGlobal)
       .SetInitLocalCallback(SingleFileInitLocal)
       .SetExecCallback(IpcScanExec)
-      .SetProjectionPushdown(true);
+      .SetProjectionPushdown(true)
+      .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
   extension.Register(single);
 
   auto multi = MultiFileFunction::Create(factory);

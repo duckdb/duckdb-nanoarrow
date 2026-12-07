@@ -36,7 +36,7 @@ void ScanInitGlobal(TableFunction::InitGlobalInput& input) {
   auto& bind = input.GetBindData<ScanBindData>();
   input.SetGlobalState<IpcScanGlobalState>(
       std::make_unique<IPCBufferStreamReader>(bind.buffers), ProjectionOf(input),
-      input.IsRowCountOnly());
+      IsRowCountOnly(input));
 }
 
 void ScanInitLocal(TableFunction::InitLocalInput& input) {
@@ -54,7 +54,8 @@ void ScanArrowIPC::Register(Extension& extension, Factory& factory) {
       .SetInitGlobalCallback(ScanInitGlobal)
       .SetInitLocalCallback(ScanInitLocal)
       .SetExecCallback(IpcScanExec)
-      .SetProjectionPushdown(true);
+      .SetProjectionPushdown(true)
+      .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
   extension.Register(function);
 }
 

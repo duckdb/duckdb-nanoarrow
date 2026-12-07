@@ -230,13 +230,16 @@ bool HasDictionary(const ArrowSchema& schema) {
 }  // namespace
 
 void IPCStreamReader::SetRowCountOnly() {
-  if (projected_column_indexes.size() != 1) {
-    return;
+  GetBaseSchema();
+  // Any column gives the row count, so take one whose zeroed buffers decode as valid
+  for (int64_t i = 0; i < base_schema->n_children; i++) {
+    if (!HasIndirection(*base_schema->children[i])) {
+      SetColumnProjection({static_cast<idx_t>(i)});
+      count_without_bodies = true;
+      return;
+    }
   }
-  if (!HasIndirection(*base_schema->children[projected_column_indexes[0]])) {
-    count_without_bodies = true;
-    dictionaries_needed = false;
-  }
+  SetColumnProjection({0});
 }
 
 void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_indexes) {
