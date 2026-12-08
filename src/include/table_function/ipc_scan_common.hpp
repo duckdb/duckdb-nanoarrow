@@ -177,6 +177,8 @@ inline bool TakeBatch(IpcScanGlobalState& global, IpcScanLocalState& local,
 
 //! Small batches are claimed together, which spreads the cost of a claim over more rows
 constexpr int64_t kClaimRows = 65536;
+//! A count reads the headers in turn anyway, so its claims are large to cost few claims
+constexpr int64_t kCountClaimRows = 4 * 1024 * 1024;
 //! The body bytes a claim that only describes its batches gathers
 constexpr idx_t kClaimBodyBytes = 4 * 1024 * 1024;
 
@@ -202,7 +204,7 @@ inline void IpcScanClaimBatch(TableFunction::ClaimBatchInput& input) {
   int64_t rows = 0;
   if (global.row_count_only) {
     int64_t length = 0;
-    while (rows < kClaimRows && global.ReadBatchLength(length)) {
+    while (rows < kCountClaimRows && global.ReadBatchLength(length)) {
       rows += length;
     }
     local.remaining_rows = static_cast<idx_t>(rows);
