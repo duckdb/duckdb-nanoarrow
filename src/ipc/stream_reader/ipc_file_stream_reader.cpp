@@ -8,13 +8,6 @@
 
 namespace ext_nanoarrow {
 
-namespace {
-
-IOException UnexpectedToken(uint32_t token) {
-  return IOException("Expected continuation token (0xFFFFFFFF) but got " +
-                     std::to_string(token));
-}
-
 //! Memory the decoder can read aligned views from
 struct AlignedBuffer {
   explicit AlignedBuffer(idx_t size) : data(size + 64) {
@@ -25,23 +18,19 @@ struct AlignedBuffer {
   data_ptr_t aligned;
 };
 
+namespace {
+
+IOException UnexpectedToken(uint32_t token) {
+  return IOException("Expected continuation token (0xFFFFFFFF) but got " +
+                     std::to_string(token));
+}
+
 //! Ranges nearer than this are read together, sized for one seek on a local disk
 constexpr idx_t kCoalesceGapBytes = 64 * 1024;
 //! Small bodies are read whole, several reads cost more than the bytes they save
 constexpr idx_t kMinBodyBytesForRanges = 1024 * 1024;
 //! Reading most of the body is the whole body read with extra system calls
 constexpr double kMaxProjectedFraction = 0.8;
-
-//! Makes the discovery decode take the uncompressed path, which only does arithmetic
-struct CodecOverride {
-  explicit CodecOverride(ArrowIpcDecoder& decoder)
-      : decoder(decoder), saved(decoder.codec) {
-    decoder.codec = NANOARROW_IPC_COMPRESSION_TYPE_NONE;
-  }
-  ~CodecOverride() { decoder.codec = saved; }
-  ArrowIpcDecoder& decoder;
-  ArrowIpcCompressionType saved;
-};
 
 //! Collects the body ranges of one decoded field, children only and never dictionaries
 bool CollectFieldRanges(const ArrowArrayView& view, const_data_ptr_t base,
@@ -403,15 +392,24 @@ void IPCFileStreamReader::DecodeBody() {
   const auto body_start = offset;
   const auto body_size = static_cast<idx_t>(decoder->body_size_bytes);
   CheckInFile(body_size);
-  auto buffer = std::make_shared<AlignedBuffer>(body_size);
   const bool is_batch = decoder->message_type == NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH;
-  std::vector<std::pair<idx_t, idx_t>> ranges;
   if (is_batch && CountsWithoutBodies() && !NeedsEndianSwap() &&
       decoder->codec == NANOARROW_IPC_COMPRESSION_TYPE_NONE) {
-    // The column only gives the row count, which the header and zeroed buffers carry
+    // The column only gives the row count, which the header and zeroed buffers carry, so
+    // one zeroed buffer stands in for every unread body
+    if (!zeroed_body || zeroed_body->data.size() < body_size + 64) {
+      zeroed_body = std::make_shared<AlignedBuffer>(body_size);
+    }
     handle.Seek(body_start + body_size);
     offset = body_start + body_size;
-  } else if (ProjectedRanges(buffer->aligned, body_size, ranges)) {
+    cur_ptr = zeroed_body->aligned;
+    cur_size = static_cast<int64_t>(body_size);
+    message_body = std::shared_ptr<std::vector<uint8_t>>(zeroed_body, &zeroed_body->data);
+    return;
+  }
+  auto buffer = std::make_shared<AlignedBuffer>(body_size);
+  std::vector<std::pair<idx_t, idx_t>> ranges;
+  if (ProjectedRanges(buffer->aligned, body_size, ranges)) {
     for (const auto& range : ranges) {
       handle.ReadAt(buffer->aligned + range.first, range.second - range.first,
                     body_start + range.first);

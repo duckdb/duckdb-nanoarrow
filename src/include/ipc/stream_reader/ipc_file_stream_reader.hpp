@@ -4,6 +4,9 @@
 
 namespace ext_nanoarrow {
 
+//! Memory the decoder can read aligned views from
+struct AlignedBuffer;
+
 //! Reads an IPC stream or file from a file handle, front to back
 class IPCFileStreamReader final : public IPCStreamReader {
  public:
@@ -57,6 +60,8 @@ class IPCFileStreamReader final : public IPCStreamReader {
   bool use_blocks = false;
   std::vector<uint8_t> message_header;
   std::shared_ptr<std::vector<uint8_t>> message_body;
+  //! The zeroed buffer a row count reads in place of the bodies it skips
+  std::shared_ptr<AlignedBuffer> zeroed_body;
 };
 
 }  // namespace ext_nanoarrow

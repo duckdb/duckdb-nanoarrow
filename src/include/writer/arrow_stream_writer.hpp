@@ -44,6 +44,7 @@ class ArrowStreamWriter {
   //! written bodies keeps their pages, which a fresh large allocation faults in again
   nanoarrow::UniqueBuffer TakeBodyBuffer();
   void ReturnBodyBuffer(nanoarrow::UniqueBuffer buffer);
+  CompressionContextPool& CompressionContexts() { return compression_contexts; }
 
   static bool IsSizeMetadataKey(const std::string& key);
 
@@ -73,6 +74,7 @@ class ArrowStreamWriter {
   std::vector<ArrowIpcFileBlock> blocks;
   std::mutex buffer_lock;
   std::vector<nanoarrow::UniqueBuffer> body_buffers;
+  CompressionContextPool compression_contexts;
   idx_t row_group_count = 0;
   idx_t total_written = 0;
   idx_t footer_size = 0;

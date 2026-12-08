@@ -30,8 +30,28 @@ struct ArrowIpcCompressionOptions {
 //! Creates an IPC decoder, nanoarrow decompresses zstd and lz4 bodies itself
 nanoarrow::ipc::UniqueDecoder NewDuckDBArrowDecoder();
 
-//! Makes an IPC encoder compress bodies, throws if this nanoarrow build lacks the codec
+//! The zstd compression contexts of one output, which its encoders take turns using. A
+//! context per buffer, as ZSTD_compress makes, allocates its large workspace every time
+class CompressionContextPool {
+ public:
+  CompressionContextPool() = default;
+  CompressionContextPool(const CompressionContextPool&) = delete;
+  CompressionContextPool& operator=(const CompressionContextPool&) = delete;
+  ~CompressionContextPool();
+
+  //! A free context, or a new one
+  void* Take();
+  void Return(void* context);
+
+ private:
+  std::mutex lock;
+  std::vector<void*> contexts;
+};
+
+//! Makes an IPC encoder compress bodies, throws if this nanoarrow build lacks the codec.
+//! With a pool, zstd compresses with the contexts of the pool
 void SetArrowIpcEncoderCompression(ArrowIpcEncoder& encoder,
-                                   const ArrowIpcCompressionOptions& options);
+                                   const ArrowIpcCompressionOptions& options,
+                                   CompressionContextPool* pool = nullptr);
 
 }  // namespace ext_nanoarrow

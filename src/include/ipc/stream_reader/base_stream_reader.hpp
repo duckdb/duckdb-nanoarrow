@@ -22,6 +22,18 @@ struct ArrowIpcMessagePrefix {
   int32_t metadata_size;
 };
 
+//! Makes a decode take the uncompressed path, which only does arithmetic on the header:
+//! the views it gives have the lengths of the batch, not its values
+struct CodecOverride {
+  explicit CodecOverride(ArrowIpcDecoder& decoder)
+      : decoder(decoder), saved(decoder.codec) {
+    decoder.codec = NANOARROW_IPC_COMPRESSION_TYPE_NONE;
+  }
+  ~CodecOverride() { decoder.codec = saved; }
+  ArrowIpcDecoder& decoder;
+  ArrowIpcCompressionType saved;
+};
+
 //! Base IPC Reader
 class IPCStreamReader {
  public:
@@ -32,6 +44,11 @@ class IPCStreamReader {
   const ArrowSchema* GetOutputSchema();
   //! Gets the next batch
   bool GetNextBatch(ArrowArray* out);
+  //! The row count of the next batch, false at the end of the stream. Requires a row
+  //! count only projection whose column reads nothing from the body
+  bool NextBatchLength(int64_t& length);
+  //! Whether the projection only counts rows and its column reads nothing from the body
+  bool CountsWithoutBodies() const { return count_without_bodies; }
   //! Ends the stream after an error, so no other reader of it continues mid message
   void Abort() { finished = true; }
   //! Gets the unique buffer to get the next batch
@@ -81,8 +98,6 @@ class IPCStreamReader {
   }
 
   bool HasProjection() const;
-  //! Whether the projection only counts rows and its column reads nothing from the body
-  bool CountsWithoutBodies() const { return count_without_bodies; }
   //! Whether any projected column is dictionary encoded
   bool DictionariesNeeded() const { return dictionaries_needed; }
   //! Whether the decoder byte swaps buffers, which rewrites them outside the body

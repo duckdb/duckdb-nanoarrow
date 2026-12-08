@@ -78,6 +78,13 @@ set(EXTENSION_SOURCES
 build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
 set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
 target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE DUCKDB_CPP_API_LOADABLE)
+if(NANOARROW_IPC_COMPRESSION)
+  # The writer compresses zstd itself to reuse its contexts, with the real zstd.h
+  target_compile_definitions(${LOADABLE_EXTENSION_NAME}
+                             PRIVATE DUCKDB_NANOARROW_WITH_ZSTD)
+  target_include_directories(${LOADABLE_EXTENSION_NAME} BEFORE
+                             PRIVATE "${ZSTD_INCLUDE_DIR}")
+endif()
 target_include_directories(${LOADABLE_EXTENSION_NAME}
                            PRIVATE ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_cpp_api_loadable

@@ -18,7 +18,9 @@ namespace ext_nanoarrow {
 //! Encodes Arrow arrays as IPC messages, a header buffer and a body buffer each
 class IpcSerializer {
  public:
-  explicit IpcSerializer(ArrowIpcCompressionOptions compression = {});
+  //! A pool makes zstd reuse its compression contexts across serializers
+  explicit IpcSerializer(ArrowIpcCompressionOptions compression = {},
+                         CompressionContextPool* pool = nullptr);
 
   //! Prepares to serialize arrays of this schema
   void Init(const ArrowSchema* schema);
@@ -42,6 +44,7 @@ class IpcSerializer {
 
  private:
   ArrowIpcCompressionOptions compression;
+  CompressionContextPool* pool;
   nanoarrow::ipc::UniqueEncoder encoder;
   nanoarrow::UniqueArrayView chunk_view;
   nanoarrow::UniqueBuffer header;

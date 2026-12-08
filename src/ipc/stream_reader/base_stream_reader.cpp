@@ -134,6 +134,8 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
     // A header can claim lengths that wrap the validation arithmetic, which would then
     // accept buffers that are too small
     // Only the projected fields are decoded, the others may not have their buffers
+    // The lengths come from the header, so a compressed body is not decompressed for them
+    CodecOverride uncompressed(*decoder.get());
     const std::vector<int64_t> all_fields{-1};
     for (const auto field : HasProjection() ? projected_fields : all_fields) {
       ArrowArrayView* view = nullptr;
@@ -188,6 +190,36 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   }
 
   ArrowArrayMove(array.get(), out);
+  return true;
+}
+
+bool IPCStreamReader::NextBatchLength(int64_t& length) {
+  if (!CountsWithoutBodies()) {
+    throw InternalException("NextBatchLength needs a row count only projection");
+  }
+  ArrowIpcMessageType message_type;
+  do {
+    // The counted column has no dictionaries, so dictionary batches are passed over
+    message_type = ReadNextMessage({NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH,
+                                    NANOARROW_IPC_MESSAGE_TYPE_DICTIONARY_BATCH});
+    if (message_type == NANOARROW_IPC_MESSAGE_TYPE_UNINITIALIZED) {
+      return false;
+    }
+  } while (message_type != NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH);
+
+  // Only the view is decoded: its lengths and buffer sizes are what a count needs
+  ArrowArrayView* view = nullptr;
+  THROW_NOT_OK(IOException, &error,
+               ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+                   decoder.get(), AllocatedDataView(cur_ptr, cur_size),
+                   projected_fields[0], dictionaries->get(), &view, &error));
+  if (!LengthFits(*view)) {
+    throw IOException("Arrow IPC record batch length is too large");
+  }
+  // The buffer sizes bound the rows, so a header cannot claim more than the body holds
+  THROW_NOT_OK(IOException, &error,
+               ArrowArrayViewValidate(view, NANOARROW_VALIDATION_LEVEL_MINIMAL, &error));
+  length = view->length;
   return true;
 }
 

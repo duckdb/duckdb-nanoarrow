@@ -73,6 +73,25 @@ struct IpcScanGlobalState {
     }
   }
 
+  //! The rows of the next batch of a row count only scan, false at the end of the stream
+  bool ReadBatchLength(int64_t& length) {
+    std::lock_guard<std::mutex> guard(lock);
+    try {
+      if (reader->CountsWithoutBodies()) {
+        return reader->NextBatchLength(length);
+      }
+      nanoarrow::UniqueArray array;
+      if (!reader->GetNextBatch(array.get())) {
+        return false;
+      }
+      length = array->length;
+      return true;
+    } catch (...) {
+      reader->Abort();
+      throw;
+    }
+  }
+
   std::mutex lock;
   std::unique_ptr<IPCStreamReader> reader;
   //! Whether the query reads no column, so batches are only counted
@@ -135,6 +154,15 @@ inline void IpcScanClaimBatch(TableFunction::ClaimBatchInput& input) {
   local.claimed.clear();
   local.next_claimed = 0;
   int64_t rows = 0;
+  if (global.row_count_only) {
+    int64_t length = 0;
+    while (rows < kClaimRows && global.ReadBatchLength(length)) {
+      rows += length;
+    }
+    local.remaining_rows = static_cast<idx_t>(rows);
+    input.SetClaimed(rows > 0);
+    return;
+  }
   while (rows < kClaimRows) {
     nanoarrow::UniqueArray array;
     if (!global.ReadBatch(array.get())) {
@@ -152,12 +180,13 @@ inline void IpcScan(TableFunction::ExecInput& input, bool claims_batches) {
   auto output = input.GetOutputChunk();
 
   if (global.row_count_only) {
+    // A claimed batch of rows is reported, then the scan asks for the next claim
     while (local.remaining_rows == 0) {
-      nanoarrow::UniqueArray array;
-      if (!TakeBatch(global, local, claims_batches, array.get())) {
+      int64_t length = 0;
+      if (claims_batches || !global.ReadBatchLength(length)) {
         return;
       }
-      local.remaining_rows = static_cast<idx_t>(array->length);
+      local.remaining_rows = static_cast<idx_t>(length);
     }
     const auto rows = std::min(local.remaining_rows, output.GetCapacity());
     output.GetVector(0).SetSize(rows);

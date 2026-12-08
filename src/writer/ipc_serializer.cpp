@@ -35,8 +35,9 @@ void CheckEncodableSchema(const ArrowSchema& schema) {
   }
 }
 
-IpcSerializer::IpcSerializer(ArrowIpcCompressionOptions compression)
-    : compression(compression) {}
+IpcSerializer::IpcSerializer(ArrowIpcCompressionOptions compression,
+                             CompressionContextPool* pool)
+    : compression(compression), pool(pool) {}
 
 void IpcSerializer::Init(const ArrowSchema* schema) {
   header.reset();
@@ -45,7 +46,7 @@ void IpcSerializer::Init(const ArrowSchema* schema) {
   chunk_view.reset();
 
   NANOARROW_THROW_NOT_OK(ArrowIpcEncoderInit(encoder.get()));
-  SetArrowIpcEncoderCompression(*encoder.get(), compression);
+  SetArrowIpcEncoderCompression(*encoder.get(), compression, pool);
   THROW_NOT_OK(InternalException, &error,
                ArrowArrayViewInitFromSchema(chunk_view.get(), schema, &error));
 }

@@ -249,7 +249,7 @@ void CopyToBatch(CopyFunction::CopyToBatchInput& input) {
   exporter.Flush();
 
   auto& writer = *input.GetInitData<CopyToInitData>().writer;
-  IpcSerializer serializer(bind.compression);
+  IpcSerializer serializer(bind.compression, &writer.CompressionContexts());
   serializer.Init(bind.schema.get());
   while (true) {
     nanoarrow::UniqueArray array;
