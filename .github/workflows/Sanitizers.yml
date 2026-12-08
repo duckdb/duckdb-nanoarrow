@@ -73,5 +73,19 @@ jobs:
       - name: Build
         run: make ${{ matrix.target }}
 
+      # TEMPORARY: shows why the runtime leaves the test extension frames unsymbolized
+      - name: Check the symbolizer on the test extension
+        if: ${{ matrix.threadsan == 1 }}
+        continue-on-error: true
+        run: |
+          ext=build/reldebug/extension/test/test.duckdb_extension
+          ls -l /usr/bin/llvm-symbolizer "$ext"
+          /usr/bin/llvm-symbolizer --version | head -2
+          /usr/bin/llvm-symbolizer --obj="$ext" 0xcad700 0xcf58d7
+          echo "--- with the module offset syntax the runtime uses"
+          printf 'CODE "%s" 0xcad700\n' "$PWD/$ext" | /usr/bin/llvm-symbolizer --inlines
+          readelf -hlW "$ext" | head -40
+          tail -c 600 "$ext" | xxd | tail -12
+
       - name: Test
         run: build/${{ matrix.target }}/test/unittest "${{ matrix.tests }}"
