@@ -42,11 +42,19 @@ jobs:
       LSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-leak-suppressions.txt
       TSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt:external_symbolizer_path=/usr/bin/llvm-symbolizer
     steps:
-      # llvm-symbolizer names the frames of the test extension, which the suppressions match
-      - name: Install Ninja and llvm-symbolizer
+      - name: Install Ninja, clang and llvm-symbolizer
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build llvm
+          sudo apt-get install -y ninja-build clang llvm
+
+      # The tests load the test extension at run time. GCC's runtime symbolizes with
+      # libbacktrace, which leaves the frames of later loaded libraries unnamed, so the
+      # suppressions miss them. Clang's runtime symbolizes them with llvm-symbolizer
+      - name: Build the thread sanitizer job with clang
+        if: ${{ matrix.threadsan == 1 }}
+        run: |
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
 
       # The thread sanitizer runtime cannot map memory with the default 32 bits of ASLR entropy
       - name: Lower ASLR entropy
@@ -72,20 +80,6 @@ jobs:
 
       - name: Build
         run: make ${{ matrix.target }}
-
-      # TEMPORARY: shows why the runtime leaves the test extension frames unsymbolized
-      - name: Check the symbolizer on the test extension
-        if: ${{ matrix.threadsan == 1 }}
-        continue-on-error: true
-        run: |
-          ext=build/reldebug/extension/test/test.duckdb_extension
-          ls -l /usr/bin/llvm-symbolizer "$ext"
-          /usr/bin/llvm-symbolizer --version | head -2
-          /usr/bin/llvm-symbolizer --obj="$ext" 0xcad700 0xcf58d7
-          echo "--- with the module offset syntax the runtime uses"
-          printf 'CODE "%s" 0xcad700\n' "$PWD/$ext" | /usr/bin/llvm-symbolizer --inlines
-          readelf -hlW "$ext" | head -40
-          tail -c 600 "$ext" | xxd | tail -12
 
       - name: Test
         run: build/${{ matrix.target }}/test/unittest "${{ matrix.tests }}"
