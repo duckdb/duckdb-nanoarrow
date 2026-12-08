@@ -163,6 +163,26 @@ void ArrowStreamWriter::Flush(const IpcMessage& message) {
   ++row_group_count;
 }
 
+nanoarrow::UniqueBuffer ArrowStreamWriter::TakeBodyBuffer() {
+  std::lock_guard<std::mutex> guard(buffer_lock);
+  if (body_buffers.empty()) {
+    return nanoarrow::UniqueBuffer();
+  }
+  auto buffer = std::move(body_buffers.back());
+  body_buffers.pop_back();
+  return buffer;
+}
+
+void ArrowStreamWriter::ReturnBodyBuffer(nanoarrow::UniqueBuffer buffer) {
+  // The batches in flight bound how many bodies are alive at once
+  constexpr idx_t kMaxPooledBodies = 16;
+  std::lock_guard<std::mutex> guard(buffer_lock);
+  if (body_buffers.size() < kMaxPooledBodies) {
+    buffer->size_bytes = 0;
+    body_buffers.push_back(std::move(buffer));
+  }
+}
+
 void ArrowStreamWriter::Finalize() {
   uint8_t end_of_stream[] = {0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00};
   std::lock_guard<std::mutex> guard(lock);

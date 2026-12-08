@@ -248,6 +248,7 @@ void CopyToBatch(CopyFunction::CopyToBatchInput& input) {
   }
   exporter.Flush();
 
+  auto& writer = *input.GetInitData<CopyToInitData>().writer;
   IpcSerializer serializer(bind.compression);
   serializer.Init(bind.schema.get());
   while (true) {
@@ -255,6 +256,7 @@ void CopyToBatch(CopyFunction::CopyToBatchInput& input) {
     if (!exporter.NextArray(*array.get())) {
       break;
     }
+    serializer.SetBody(writer.TakeBodyBuffer());
     serializer.Serialize(array.get());
     array->release = nullptr;
     batch.messages.push_back(IpcMessage{serializer.GetHeader(), serializer.GetBody(),
@@ -266,8 +268,9 @@ void CopyToBatch(CopyFunction::CopyToBatchInput& input) {
 void CopyToFlush(CopyFunction::CopyToFlushInput& input) {
   auto& init = input.GetInitData<CopyToInitData>();
   auto& batch = input.GetBatchData<CopyToBatchData>();
-  for (const auto& message : batch.messages) {
+  for (auto& message : batch.messages) {
     init.writer->Flush(message);
+    init.writer->ReturnBodyBuffer(std::move(message.body));
   }
 }
 

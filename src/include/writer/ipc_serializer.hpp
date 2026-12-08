@@ -37,6 +37,8 @@ class IpcSerializer {
 
   nanoarrow::UniqueBuffer GetHeader();
   nanoarrow::UniqueBuffer GetBody();
+  //! Encodes the next body into this buffer, reusing its allocation
+  void SetBody(nanoarrow::UniqueBuffer buffer);
 
  private:
   ArrowIpcCompressionOptions compression;

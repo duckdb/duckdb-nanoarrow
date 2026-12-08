@@ -40,6 +40,10 @@ class ArrowStreamWriter {
   idx_t FooterSize() const { return footer_size; }
   idx_t SchemaMessageSize() const { return schema_message_size; }
   const ArrowBatchStats& BatchStats() const { return batch_stats; }
+  //! A body buffer of an earlier batch, or an empty one. Reusing the allocations of
+  //! written bodies keeps their pages, which a fresh large allocation faults in again
+  nanoarrow::UniqueBuffer TakeBodyBuffer();
+  void ReturnBodyBuffer(nanoarrow::UniqueBuffer buffer);
 
   static bool IsSizeMetadataKey(const std::string& key);
 
@@ -67,6 +71,8 @@ class ArrowStreamWriter {
   ArrowBatchStats batch_stats{};
   std::mutex lock;
   std::vector<ArrowIpcFileBlock> blocks;
+  std::mutex buffer_lock;
+  std::vector<nanoarrow::UniqueBuffer> body_buffers;
   idx_t row_group_count = 0;
   idx_t total_written = 0;
   idx_t footer_size = 0;

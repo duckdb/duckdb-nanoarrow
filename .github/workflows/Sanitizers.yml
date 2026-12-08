@@ -40,7 +40,7 @@ jobs:
       THREADSAN: ${{ matrix.threadsan }}
       VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
       LSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-leak-suppressions.txt
-      TSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt
+      TSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt:log_path=${{ github.workspace }}/tsan-report
     steps:
       - name: Install Ninja
         run: |
@@ -74,3 +74,34 @@ jobs:
 
       - name: Test
         run: build/${{ matrix.target }}/test/unittest "${{ matrix.tests }}"
+
+      # TEMPORARY: the runner keeps only the tail of a report, and frames in the test
+      # extension come out unsymbolized
+      - name: Symbolize thread sanitizer reports
+        if: ${{ failure() && matrix.threadsan == 1 }}
+        run: |
+          python3 - <<'PY'
+          import glob, re, subprocess
+          ext = "build/reldebug/extension/test/test.duckdb_extension"
+          frame = re.compile(r"\(test\.duckdb_extension\+(0x[0-9a-f]+)\)")
+          reports = sorted(glob.glob("tsan-report.*"))
+          print(f"{len(reports)} report files")
+          seen = 0
+          for path in reports:
+              for report in open(path, errors="replace").read().split("==================")[1::2]:
+                  if seen >= 4:
+                      break
+                  seen += 1
+                  lines = report.splitlines()[:120]
+                  offsets = sorted({m.group(1) for l in lines for m in frame.finditer(l)})
+                  names = {}
+                  if offsets:
+                      # each offset gives a function line and a location line
+                      out = subprocess.run(["addr2line", "-f", "-C", "-e", ext, *offsets],
+                                           capture_output=True, text=True).stdout.splitlines()
+                      for i, off in enumerate(offsets):
+                          names[off] = f"{out[2 * i][:120]} {out[2 * i + 1]}"
+                  print(f"===== {path} =====")
+                  for l in lines:
+                      print(frame.sub(lambda m: names.get(m.group(1), m.group(0)), l))
+          PY

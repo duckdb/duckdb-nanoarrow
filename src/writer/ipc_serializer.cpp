@@ -141,4 +141,6 @@ nanoarrow::UniqueBuffer IpcSerializer::GetBody() {
   return result_body;
 }
 
+void IpcSerializer::SetBody(nanoarrow::UniqueBuffer buffer) { body = std::move(buffer); }
+
 }  // namespace ext_nanoarrow
