@@ -10,6 +10,8 @@ namespace {
 // read_arrow() is a multi file function over a function that reads one file. The
 // multi file function globs and lists files, and maps their columns onto each other.
 constexpr const char* kSingleFileFunction = "read_arrow_single_file";
+//! A stream does not tell its batch count up front, so the engine's thread count caps it
+constexpr idx_t kStreamMaxThreads = 1000000;
 
 struct SingleFileBindData {
   //! The path, or the struct of the path and the options to open the file with
@@ -39,9 +41,13 @@ void SingleFileBind(TableFunction::BindInput& input) {
 
 void SingleFileInitGlobal(TableFunction::InitGlobalInput& input) {
   auto& bind = input.GetBindData<SingleFileBindData>();
-  input.SetGlobalState<IpcScanGlobalState>(
-      OpenReader(input.GetContext(), bind.file, bind.path), ProjectionOf(input),
-      IsRowCountOnly(input));
+  auto reader = OpenReader(input.GetContext(), bind.file, bind.path);
+  // The threads convert the batches in parallel, at most one thread per batch a footer
+  // lists
+  const auto footer_batches = reader->RecordBatchBlockCount();
+  input.SetMaxThreads(footer_batches == 0 ? kStreamMaxThreads : footer_batches);
+  input.SetGlobalState<IpcScanGlobalState>(std::move(reader), ProjectionOf(input),
+                                           IsRowCountOnly(input));
 }
 
 void SingleFileInitLocal(TableFunction::InitLocalInput& input) {
@@ -86,7 +92,8 @@ void ReadArrow::Register(Extension& extension, Factory& factory) {
   single.SetBindCallback(SingleFileBind)
       .SetInitGlobalCallback(SingleFileInitGlobal)
       .SetInitLocalCallback(SingleFileInitLocal)
-      .SetExecCallback(IpcScanExec)
+      .SetExecCallback(IpcScanClaimedExec)
+      .SetClaimBatchCallback(IpcScanClaimBatch)
       .SetProjectionPushdown(true)
       .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
   extension.Register(single);

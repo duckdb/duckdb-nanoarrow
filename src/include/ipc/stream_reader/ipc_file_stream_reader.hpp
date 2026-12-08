@@ -12,6 +12,11 @@ class IPCFileStreamReader final : public IPCStreamReader {
 
   ArrowIpcMessageType ReadNextMessage() override;
 
+  //! The record batches a trusted footer lists, zero for a stream
+  idx_t RecordBatchBlockCount() const {
+    return use_blocks ? blocks.size() - dictionary_block_count : 0;
+  }
+
  private:
   //! Thrown when the file ends before a read is complete
   struct EndOfInput {};
