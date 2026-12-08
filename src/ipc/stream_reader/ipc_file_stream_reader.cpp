@@ -330,19 +330,21 @@ bool IPCFileStreamReader::DecodeHeader(idx_t message_header_size) {
                                               static_cast<int64_t>(message_header_size)));
 }
 
-bool IPCFileStreamReader::ProjectedRanges(const_data_ptr_t base, idx_t body_size,
+bool IPCFileStreamReader::ProjectedRanges(ArrowIpcDecoder& body_decoder,
+                                          ArrowError& body_error, const_data_ptr_t base,
+                                          idx_t body_size,
                                           std::vector<std::pair<idx_t, idx_t>>& merged) {
   if (!HasProjection() || body_size < kMinBodyBytesForRanges ||
       static_cast<int64_t>(projected_fields.size()) >= GetBaseSchema()->n_children) {
     return false;
   }
   // Only a record batch has projected fields, and a swap rewrites buffers elsewhere
-  if (decoder->message_type != NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH ||
+  if (body_decoder.message_type != NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH ||
       NeedsEndianSwap()) {
     return false;
   }
   // Unions carried an extra buffer before V5, which shifts every later buffer index
-  if (decoder->metadata_version < NANOARROW_IPC_METADATA_VERSION_V5) {
+  if (body_decoder.metadata_version < NANOARROW_IPC_METADATA_VERSION_V5) {
     return false;
   }
 
@@ -350,12 +352,12 @@ bool IPCFileStreamReader::ProjectedRanges(const_data_ptr_t base, idx_t body_size
   std::vector<std::pair<idx_t, idx_t>> ranges;
   {
     // Compressed buffers are found at the same offsets, only their contents differ
-    CodecOverride codec_override(*decoder.get());
+    CodecOverride codec_override(body_decoder);
     for (const auto field_index : projected_fields) {
       ArrowArrayView* view = nullptr;
-      if (ArrowIpcDecoderDecodeArrayViewWithDictionaries(decoder.get(), body_view,
-                                                         field_index, dictionaries->get(),
-                                                         &view, &error) != NANOARROW_OK ||
+      if (ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+              &body_decoder, body_view, field_index, dictionaries->get(), &view,
+              &body_error) != NANOARROW_OK ||
           !CollectFieldRanges(*view, base, body_size, ranges)) {
         return false;
       }
@@ -385,14 +387,28 @@ void IPCFileStreamReader::DecodeBody() {
   message_body.reset();
   cur_ptr = nullptr;
   cur_size = 0;
+  const bool is_batch = decoder->message_type == NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH;
   if (decoder->body_size_bytes <= 0) {
+    if (is_batch && deferred_target) {
+      deferred_target->header = message_header;
+      deferred_target->body_offset = offset;
+      deferred_target->body_size = 0;
+    }
     return;
   }
   EnsureInputStreamAligned();
   const auto body_start = offset;
   const auto body_size = static_cast<idx_t>(decoder->body_size_bytes);
   CheckInFile(body_size);
-  const bool is_batch = decoder->message_type == NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH;
+  if (is_batch && deferred_target) {
+    // The body is read by its offset later, so the walk only passes over it
+    deferred_target->header = message_header;
+    deferred_target->body_offset = body_start;
+    deferred_target->body_size = body_size;
+    handle.Seek(body_start + body_size);
+    offset = body_start + body_size;
+    return;
+  }
   if (is_batch && CountsWithoutBodies() && !NeedsEndianSwap() &&
       decoder->codec == NANOARROW_IPC_COMPRESSION_TYPE_NONE) {
     // The column only gives the row count, which the header and zeroed buffers carry, so
@@ -407,21 +423,46 @@ void IPCFileStreamReader::DecodeBody() {
     message_body = std::shared_ptr<std::vector<uint8_t>>(zeroed_body, &zeroed_body->data);
     return;
   }
-  auto buffer = std::make_shared<AlignedBuffer>(body_size);
-  std::vector<std::pair<idx_t, idx_t>> ranges;
-  if (ProjectedRanges(buffer->aligned, body_size, ranges)) {
-    for (const auto& range : ranges) {
-      handle.ReadAt(buffer->aligned + range.first, range.second - range.first,
-                    body_start + range.first);
-    }
+  std::shared_ptr<AlignedBuffer> buffer;
+  if (is_batch && HasProjection()) {
+    buffer = ReadBodyAt(*decoder.get(), error, body_start, body_size);
     handle.Seek(body_start + body_size);
     offset = body_start + body_size;
   } else {
+    buffer = std::make_shared<AlignedBuffer>(body_size);
     ReadData(buffer->aligned, body_size);
   }
   cur_ptr = buffer->aligned;
   cur_size = static_cast<int64_t>(body_size);
   message_body = std::shared_ptr<std::vector<uint8_t>>(buffer, &buffer->data);
+}
+
+std::shared_ptr<AlignedBuffer> IPCFileStreamReader::ReadBodyAt(
+    ArrowIpcDecoder& body_decoder, ArrowError& body_error, idx_t body_start,
+    idx_t body_size) {
+  auto buffer = std::make_shared<AlignedBuffer>(body_size);
+  std::vector<std::pair<idx_t, idx_t>> ranges;
+  if (ProjectedRanges(body_decoder, body_error, buffer->aligned, body_size, ranges)) {
+    for (const auto& range : ranges) {
+      handle.ReadAt(buffer->aligned + range.first, range.second - range.first,
+                    body_start + range.first);
+    }
+  } else if (body_size > 0) {
+    handle.ReadAt(buffer->aligned, body_size, body_start);
+  }
+  return buffer;
+}
+
+nanoarrow::UniqueBuffer IPCFileStreamReader::ReadDeferredBody(
+    ArrowIpcDecoder& body_decoder, ArrowError& body_error, const DeferredBatch& batch,
+    const_data_ptr_t& body) {
+  auto buffer = ReadBodyAt(body_decoder, body_error, batch.body_offset, batch.body_size);
+  body = buffer->aligned;
+  nanoarrow::UniqueBuffer out;
+  nanoarrow::BufferInitWrapped(
+      out.get(), std::shared_ptr<std::vector<uint8_t>>(buffer, &buffer->data),
+      buffer->aligned, static_cast<int64_t>(batch.body_size));
+  return out;
 }
 
 nanoarrow::UniqueBuffer IPCFileStreamReader::GetUniqueBuffer() {

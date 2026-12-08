@@ -43,8 +43,18 @@ class IPCFileStreamReader final : public IPCStreamReader {
   ArrowIpcMessageType ReadNextStreamMessage();
   //! The byte ranges of the body the projected columns read, merged, or false when the
   //! body is better read whole
-  bool ProjectedRanges(const_data_ptr_t base, idx_t body_size,
+  bool ProjectedRanges(ArrowIpcDecoder& body_decoder, ArrowError& body_error,
+                       const_data_ptr_t base, idx_t body_size,
                        std::vector<std::pair<idx_t, idx_t>>& merged);
+  //! Reads a body at an offset of the file, only the projected ranges when they are few
+  std::shared_ptr<AlignedBuffer> ReadBodyAt(ArrowIpcDecoder& body_decoder,
+                                            ArrowError& body_error, idx_t body_start,
+                                            idx_t body_size);
+  bool SupportsDeferredBodies() const override { return true; }
+  nanoarrow::UniqueBuffer ReadDeferredBody(ArrowIpcDecoder& body_decoder,
+                                           ArrowError& body_error,
+                                           const DeferredBatch& batch,
+                                           const_data_ptr_t& body) override;
   //! Rejects a message part that runs past the end of the file
   void CheckInFile(idx_t size);
 

@@ -34,6 +34,21 @@ struct CodecOverride {
   ArrowIpcCompressionType saved;
 };
 
+//! A record batch whose body is read and decoded later, on any thread
+struct DeferredBatch {
+  //! The message prefix and header
+  std::vector<uint8_t> header;
+  idx_t body_offset = 0;
+  idx_t body_size = 0;
+};
+
+//! What one thread decodes deferred batches with
+struct BatchDecoder {
+  nanoarrow::ipc::UniqueDecoder decoder;
+  std::vector<uint8_t> aligned_header;
+  ArrowError error{};
+};
+
 //! Base IPC Reader
 class IPCStreamReader {
  public:
@@ -49,6 +64,16 @@ class IPCStreamReader {
   bool NextBatchLength(int64_t& length);
   //! Whether the projection only counts rows and its column reads nothing from the body
   bool CountsWithoutBodies() const { return count_without_bodies; }
+  //! Whether batches can be read and decoded apart from the walk of the stream, which
+  //! needs a stream without dictionaries, as they change as the stream goes on
+  bool CanDeferBatches();
+  //! Reads up to the next record batch, leaving its body unread. False at the end
+  bool NextDeferredBatch(DeferredBatch& out);
+  //! Sets up a decoder for the deferred batches of this stream
+  void InitBatchDecoder(BatchDecoder& out);
+  //! Reads and decodes a deferred batch. Safe to call from several threads at once
+  void DecodeDeferredBatch(BatchDecoder& local, const DeferredBatch& batch,
+                           ArrowArray* out);
   //! Ends the stream after an error, so no other reader of it continues mid message
   void Abort() { finished = true; }
   //! Gets the unique buffer to get the next batch
@@ -80,6 +105,21 @@ class IPCStreamReader {
   idx_t DecodeMetadata();
   //! Validate and decode a complete header, returning true for end of stream
   bool DecodeHeaderBuffer(ArrowBufferView header);
+  static bool DecodeHeaderBuffer(ArrowIpcDecoder& decoder, std::vector<uint8_t>& aligned,
+                                 ArrowError& error, ArrowBufferView header);
+  //! Decodes the record batch whose header the decoder holds from its body
+  void DecodeRecordBatch(ArrowIpcDecoder& decoder, ArrowError& error,
+                         const_data_ptr_t body, int64_t body_size,
+                         nanoarrow::UniqueBuffer body_owner, ArrowArray* out);
+  //! Whether the reader can leave bodies unread and read them later by their offset
+  virtual bool SupportsDeferredBodies() const { return false; }
+  //! Reads the body of a deferred batch, whose header the decoder holds
+  virtual nanoarrow::UniqueBuffer ReadDeferredBody(ArrowIpcDecoder& decoder,
+                                                   ArrowError& error,
+                                                   const DeferredBatch& batch,
+                                                   const_data_ptr_t& body) {
+    throw InternalException("IPCStreamReader::ReadDeferredBody not implemented");
+  }
   //! Decodes the schema message the decoder holds and prepares it for batches
   void DecodeSchema();
   //! Takes the schema of the footer the decoder decoded last, which files carry too
@@ -131,6 +171,8 @@ class IPCStreamReader {
   int64_t cur_size{};
 
   bool finished{false};
+  //! Where the next record batch is described instead of read, null when reading
+  DeferredBatch* deferred_target = nullptr;
 
   ArrowIpcMessagePrefix message_prefix{};
   static constexpr uint32_t kContinuationToken = 0xFFFFFFFF;

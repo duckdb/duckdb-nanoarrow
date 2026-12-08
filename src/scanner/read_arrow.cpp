@@ -24,6 +24,8 @@ std::unique_ptr<IPCFileStreamReader> OpenReader(Context& context, const Value& f
   auto fs = context.GetFileSystem();
   auto options = fs.CreateOpenOptions();
   options.SetFlag(FileFlags::READ);
+  // Claimed batches are read by their offsets from several threads
+  options.SetFlag(FileFlags::PARALLEL_ACCESS);
   options.SetValues(file);
   return std::make_unique<IPCFileStreamReader>(fs.OpenFile(path, options), path);
 }

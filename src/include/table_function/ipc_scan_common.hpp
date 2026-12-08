@@ -60,6 +60,7 @@ struct IpcScanGlobalState {
     } else if (!projection.empty()) {
       reader->SetColumnProjection(projection);
     }
+    defers_batches = !row_count_only && reader->CanDeferBatches();
   }
 
   //! Decodes the next batch of the stream, false at its end
@@ -92,10 +93,23 @@ struct IpcScanGlobalState {
     }
   }
 
+  //! Describes the next batch, whose body a thread reads later, false at the end
+  bool ReadDeferredBatch(DeferredBatch& out) {
+    std::lock_guard<std::mutex> guard(lock);
+    try {
+      return reader->NextDeferredBatch(out);
+    } catch (...) {
+      reader->Abort();
+      throw;
+    }
+  }
+
   std::mutex lock;
   std::unique_ptr<IPCStreamReader> reader;
   //! Whether the query reads no column, so batches are only counted
   bool row_count_only;
+  //! Whether a claim only describes its batches, which the threads then read in parallel
+  bool defers_batches = false;
 };
 
 struct IpcScanLocalState {
@@ -109,7 +123,10 @@ struct IpcScanLocalState {
   idx_t remaining_rows = 0;
   //! The batches a scan that claims batches took, until the exec callback converts them
   std::vector<nanoarrow::UniqueArray> claimed;
+  //! The batches a claim described, when the scan reads them after the claim
+  std::vector<DeferredBatch> deferred;
   idx_t next_claimed = 0;
+  std::unique_ptr<BatchDecoder> batch_decoder;
 };
 
 //! Whether the query reads no column, which the scan is told by the empty virtual column
@@ -138,6 +155,19 @@ inline bool TakeBatch(IpcScanGlobalState& global, IpcScanLocalState& local,
   if (!claims_batches) {
     return global.ReadBatch(out);
   }
+  if (global.defers_batches) {
+    if (local.next_claimed >= local.deferred.size()) {
+      return false;
+    }
+    if (!local.batch_decoder) {
+      local.batch_decoder = std::make_unique<BatchDecoder>();
+      std::lock_guard<std::mutex> guard(global.lock);
+      global.reader->InitBatchDecoder(*local.batch_decoder);
+    }
+    global.reader->DecodeDeferredBatch(*local.batch_decoder,
+                                       local.deferred[local.next_claimed++], out);
+    return true;
+  }
   if (local.next_claimed >= local.claimed.size()) {
     return false;
   }
@@ -147,12 +177,28 @@ inline bool TakeBatch(IpcScanGlobalState& global, IpcScanLocalState& local,
 
 //! Small batches are claimed together, which spreads the cost of a claim over more rows
 constexpr int64_t kClaimRows = 65536;
+//! The body bytes a claim that only describes its batches gathers
+constexpr idx_t kClaimBodyBytes = 4 * 1024 * 1024;
 
 inline void IpcScanClaimBatch(TableFunction::ClaimBatchInput& input) {
   auto& global = input.GetGlobalState<IpcScanGlobalState>();
   auto& local = input.GetLocalState<IpcScanLocalState>();
   local.claimed.clear();
+  local.deferred.clear();
   local.next_claimed = 0;
+  if (global.defers_batches) {
+    idx_t bytes = 0;
+    while (bytes < kClaimBodyBytes) {
+      DeferredBatch batch;
+      if (!global.ReadDeferredBatch(batch)) {
+        break;
+      }
+      bytes += batch.header.size() + batch.body_size;
+      local.deferred.push_back(std::move(batch));
+    }
+    input.SetClaimed(!local.deferred.empty());
+    return;
+  }
   int64_t rows = 0;
   if (global.row_count_only) {
     int64_t length = 0;

@@ -129,28 +129,35 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
     }
   }
 
-  struct ArrowBufferView body_view = AllocatedDataView(cur_ptr, cur_size);
+  DecodeRecordBatch(*decoder.get(), error, cur_ptr, cur_size, GetUniqueBuffer(), out);
+  return true;
+}
+
+void IPCStreamReader::DecodeRecordBatch(ArrowIpcDecoder& decoder, ArrowError& error,
+                                        const_data_ptr_t body, int64_t body_size,
+                                        nanoarrow::UniqueBuffer body_owner,
+                                        ArrowArray* out) {
+  const bool thread_safe_shared = ArrowSharedBufferIsThreadSafe();
+  struct ArrowBufferView body_view = AllocatedDataView(body, body_size);
   {
     // A header can claim lengths that wrap the validation arithmetic, which would then
     // accept buffers that are too small
     // Only the projected fields are decoded, the others may not have their buffers
     // The lengths come from the header, so a compressed body is not decompressed for them
-    CodecOverride uncompressed(*decoder.get());
+    CodecOverride uncompressed(decoder);
     const std::vector<int64_t> all_fields{-1};
     for (const auto field : HasProjection() ? projected_fields : all_fields) {
       ArrowArrayView* view = nullptr;
-      THROW_NOT_OK(
-          IOException, &error,
-          ArrowIpcDecoderDecodeArrayViewWithDictionaries(
-              decoder.get(), body_view, field, dictionaries->get(), &view, &error));
+      THROW_NOT_OK(IOException, &error,
+                   ArrowIpcDecoderDecodeArrayViewWithDictionaries(
+                       &decoder, body_view, field, dictionaries->get(), &view, &error));
       if (!LengthFits(*view)) {
         throw IOException("Arrow IPC record batch length is too large");
       }
     }
   }
-  nanoarrow::UniqueBuffer body_shared = GetUniqueBuffer();
   nanoarrow::UniqueBuffer shared;
-  NANOARROW_THROW_NOT_OK(ArrowSharedBufferInit(shared.get(), body_shared.get()));
+  NANOARROW_THROW_NOT_OK(ArrowSharedBufferInit(shared.get(), body_owner.get()));
   nanoarrow::UniqueArray array;
   if (HasProjection()) {
     NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(array.get(), NANOARROW_TYPE_STRUCT));
@@ -159,19 +166,17 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
 
     if (thread_safe_shared) {
       for (int64_t i = 0; i < array->n_children; i++) {
-        THROW_NOT_OK(
-            IOException, &error,
-            ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries(
-                decoder.get(), shared.get(), projected_fields[i], dictionaries->get(),
-                array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error));
+        THROW_NOT_OK(IOException, &error,
+                     ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries(
+                         &decoder, shared.get(), projected_fields[i], dictionaries->get(),
+                         array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error));
       }
     } else {
       for (int64_t i = 0; i < array->n_children; i++) {
-        THROW_NOT_OK(
-            IOException, &error,
-            ArrowIpcDecoderDecodeArrayWithDictionaries(
-                decoder.get(), body_view, projected_fields[i], dictionaries->get(),
-                array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error));
+        THROW_NOT_OK(IOException, &error,
+                     ArrowIpcDecoderDecodeArrayWithDictionaries(
+                         &decoder, body_view, projected_fields[i], dictionaries->get(),
+                         array->children[i], NANOARROW_VALIDATION_LEVEL_FULL, &error));
       }
     }
 
@@ -180,17 +185,16 @@ bool IPCStreamReader::GetNextBatch(ArrowArray* out) {
   } else if (thread_safe_shared) {
     THROW_NOT_OK(IOException, &error,
                  ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries(
-                     decoder.get(), shared.get(), -1, dictionaries->get(), array.get(),
+                     &decoder, shared.get(), -1, dictionaries->get(), array.get(),
                      NANOARROW_VALIDATION_LEVEL_FULL, &error));
   } else {
     THROW_NOT_OK(IOException, &error,
                  ArrowIpcDecoderDecodeArrayWithDictionaries(
-                     decoder.get(), body_view, -1, dictionaries->get(), array.get(),
+                     &decoder, body_view, -1, dictionaries->get(), array.get(),
                      NANOARROW_VALIDATION_LEVEL_FULL, &error));
   }
 
   ArrowArrayMove(array.get(), out);
-  return true;
 }
 
 bool IPCStreamReader::NextBatchLength(int64_t& length) {
@@ -274,6 +278,46 @@ void IPCStreamReader::SetRowCountOnly() {
   SetColumnProjection({0});
 }
 
+bool IPCStreamReader::CanDeferBatches() {
+  return SupportsDeferredBodies() && !CountsWithoutBodies() &&
+         !HasDictionary(*GetBaseSchema());
+}
+
+bool IPCStreamReader::NextDeferredBatch(DeferredBatch& out) {
+  deferred_target = &out;
+  try {
+    const auto message_type = ReadNextMessage({NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH});
+    deferred_target = nullptr;
+    return message_type == NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH;
+  } catch (...) {
+    deferred_target = nullptr;
+    throw;
+  }
+}
+
+void IPCStreamReader::InitBatchDecoder(BatchDecoder& out) {
+  out.decoder = NewDuckDBArrowDecoder();
+  THROW_NOT_OK(IOException, &out.error,
+               ArrowIpcDecoderSetEndianness(out.decoder.get(), stream_endianness));
+  THROW_NOT_OK(IOException, &out.error,
+               ArrowIpcDecoderSetSchema(out.decoder.get(), GetBaseSchema(), &out.error));
+}
+
+void IPCStreamReader::DecodeDeferredBatch(BatchDecoder& local, const DeferredBatch& batch,
+                                          ArrowArray* out) {
+  auto& batch_decoder = *local.decoder.get();
+  const auto header =
+      AllocatedDataView(batch.header.data(), static_cast<int64_t>(batch.header.size()));
+  if (DecodeHeaderBuffer(batch_decoder, local.aligned_header, local.error, header) ||
+      batch_decoder.message_type != NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH) {
+    throw InternalException("A deferred Arrow IPC batch is not a record batch");
+  }
+  const_data_ptr_t body = nullptr;
+  auto owner = ReadDeferredBody(batch_decoder, local.error, batch, body);
+  DecodeRecordBatch(batch_decoder, local.error, body,
+                    static_cast<int64_t>(batch.body_size), std::move(owner), out);
+}
+
 void IPCStreamReader::SetColumnProjection(const std::vector<idx_t>& column_indexes) {
   if (column_indexes.empty()) {
     throw InternalException("Can't request zero fields projected from IpcStreamReader");
@@ -328,6 +372,16 @@ idx_t IPCStreamReader::DecodeMetadata() {
 }
 
 bool IPCStreamReader::DecodeHeaderBuffer(ArrowBufferView header) {
+  if (DecodeHeaderBuffer(*decoder.get(), aligned_header, error, header)) {
+    finished = true;
+    return true;
+  }
+  return false;
+}
+
+bool IPCStreamReader::DecodeHeaderBuffer(ArrowIpcDecoder& decoder,
+                                         std::vector<uint8_t>& aligned_header,
+                                         ArrowError& error, ArrowBufferView header) {
   // FlatBuffer verification requires alignment, which sliced input buffers may lack.
   if (reinterpret_cast<uintptr_t>(header.data.data) % alignof(uint64_t) != 0) {
     if (aligned_header.size() < static_cast<size_t>(header.size_bytes)) {
@@ -336,17 +390,16 @@ bool IPCStreamReader::DecodeHeaderBuffer(ArrowBufferView header) {
     std::memcpy(aligned_header.data(), header.data.data, header.size_bytes);
     header.data.data = aligned_header.data();
   }
-  auto status = ArrowIpcDecoderVerifyHeader(decoder.get(), header, &error);
+  auto status = ArrowIpcDecoderVerifyHeader(&decoder, header, &error);
   if (status == ENODATA) {
-    finished = true;
     return true;
   }
   THROW_NOT_OK(IOException, &error, status);
-  if (decoder->body_size_bytes < 0) {
+  if (decoder.body_size_bytes < 0) {
     throw IOException("Arrow IPC message body size must not be negative");
   }
   THROW_NOT_OK(IOException, &error,
-               ArrowIpcDecoderDecodeHeader(decoder.get(), header, &error));
+               ArrowIpcDecoderDecodeHeader(&decoder, header, &error));
   return false;
 }
 
