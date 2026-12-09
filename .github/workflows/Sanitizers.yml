@@ -29,20 +29,32 @@ jobs:
           - name: Address sanitizer
             target: relassert
             threadsan: 0
+            tests: "test/*"
+          # The TPC slow tests take longer than a test batch may under the thread sanitizer
           - name: Thread sanitizer
             target: reldebug
             threadsan: 1
+            tests: "test/*.test"
     env:
       GEN: ninja
       THREADSAN: ${{ matrix.threadsan }}
       VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
       LSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-leak-suppressions.txt
-      TSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt
+      TSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt:external_symbolizer_path=/usr/bin/llvm-symbolizer
     steps:
-      - name: Install Ninja
+      - name: Install Ninja, clang and llvm-symbolizer
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build
+          sudo apt-get install -y ninja-build clang llvm
+
+      # The tests load the test extension at run time. GCC's runtime symbolizes with
+      # libbacktrace, which leaves the frames of later loaded libraries unnamed, so the
+      # suppressions miss them. Clang's runtime symbolizes them with llvm-symbolizer
+      - name: Build the thread sanitizer job with clang
+        if: ${{ matrix.threadsan == 1 }}
+        run: |
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
 
       # The thread sanitizer runtime cannot map memory with the default 32 bits of ASLR entropy
       - name: Lower ASLR entropy
@@ -70,4 +82,4 @@ jobs:
         run: make ${{ matrix.target }}
 
       - name: Test
-        run: build/${{ matrix.target }}/test/unittest "test/*"
+        run: build/${{ matrix.target }}/test/unittest "${{ matrix.tests }}"

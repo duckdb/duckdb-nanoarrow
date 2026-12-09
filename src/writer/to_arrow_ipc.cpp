@@ -1,191 +1,161 @@
 #include "writer/to_arrow_ipc.hpp"
 
 #include "ipc/codecs.hpp"
-#include "writer/column_data_collection_serializer.hpp"
-
-#include "duckdb/common/arrow/arrow_appender.hpp"
-#include "duckdb/common/exception/binder_exception.hpp"
-#include "duckdb/common/vector/vector_writer.hpp"
-#include "duckdb/execution/physical_operator.hpp"
-#include "duckdb/function/function.hpp"
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/main/client_context.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-
-namespace duckdb {
+#include "writer/ipc_serializer.hpp"
 
 namespace ext_nanoarrow {
 
-struct ToArrowIpcFunctionData : public TableFunctionData {
-  ToArrowIpcFunctionData() = default;
-  ClientProperties options;
+namespace {
+
+struct ToIpcBindData {
+  std::vector<LogicalType> types;
+  std::vector<std::string> names;
   ArrowIpcCompressionOptions compression;
   nanoarrow::UniqueSchema schema;
-  vector<LogicalType> logical_types;
-  const idx_t chunk_size = ToArrowIPCFunction::DEFAULT_CHUNK_SIZE * STANDARD_VECTOR_SIZE;
 };
 
-struct ToArrowIpcGlobalState : public GlobalTableFunctionState {
-  ToArrowIpcGlobalState() : sent_schema(false) {}
-  atomic<bool> sent_schema;
-  mutex lock;
+struct ToIpcGlobalState {
+  std::atomic<bool> sent_schema{false};
 };
 
-struct ToArrowIpcLocalState : public LocalTableFunctionState {
-  unique_ptr<ArrowAppender> appender;
-  unique_ptr<ColumnDataCollectionSerializer> serializer;
-  idx_t current_count = 0;
+struct ToIpcLocalState {
+  std::unique_ptr<ArrowExporter> exporter;
+  std::unique_ptr<IpcSerializer> serializer;
   bool checked_schema = false;
 };
 
-unique_ptr<LocalTableFunctionState> ToArrowIPCFunction::InitLocal(
-    ExecutionContext& context, TableFunctionInitInput& input,
-    GlobalTableFunctionState* global_state) {
-  auto local_state = make_uniq<ToArrowIpcLocalState>();
-  auto& data = input.bind_data->Cast<ToArrowIpcFunctionData>();
-  local_state->serializer = make_uniq<ColumnDataCollectionSerializer>(
-      data.options, BufferAllocator::Get(context.client), data.compression);
-  local_state->serializer->Init(data.schema.get(), data.logical_types);
-  return std::move(local_state);
+//! One IPC message is its header followed by its body
+void WriteMessage(DataChunk& output, idx_t row, const nanoarrow::UniqueBuffer& header,
+                  const nanoarrow::UniqueBuffer& body, bool is_header) {
+  std::string message;
+  message.reserve(static_cast<size_t>(header->size_bytes + body->size_bytes));
+  message.append(reinterpret_cast<const char*>(header->data),
+                 static_cast<size_t>(header->size_bytes));
+  message.append(reinterpret_cast<const char*>(body->data),
+                 static_cast<size_t>(body->size_bytes));
+  output.GetVector(0).AssignString(row, message);
+  output.GetVector(1).GetDataMutable<bool>()[row] = is_header;
 }
 
-unique_ptr<GlobalTableFunctionState> ToArrowIPCFunction::InitGlobal(
-    ClientContext& context, TableFunctionInitInput& input) {
-  return make_uniq<ToArrowIpcGlobalState>();
-}
+void ToIpcBind(TableFunction::BindInput& input) {
+  auto bind = std::make_unique<ToIpcBindData>();
+  auto& factory = input.GetContext().GetFactory();
 
-unique_ptr<FunctionData> ToArrowIPCFunction::Bind(ClientContext& context,
-                                                  TableFunctionBindInput& input,
-                                                  vector<LogicalType>& return_types,
-                                                  vector<Identifier>& names) {
-  auto result = make_uniq<ToArrowIpcFunctionData>();
-  for (auto& kv : input.named_parameters) {
-    if (kv.second.IsNull()) {
+  // Everything after the table is a named option
+  for (idx_t i = input.GetArgumentCounts().NamedOffset(); i < input.GetArgCount(); i++) {
+    const auto name = input.GetArgName(i);
+    auto value = input.GetConstantArgument(i);
+    if (value.IsNull()) {
       throw BinderException("Cannot use NULL as function argument");
     }
-    result->compression.TrySetOption(kv.first.GetIdentifierName(), kv.second);
-  }
-  result->compression.Validate();
-
-  return_types.emplace_back(LogicalType::BLOB);
-  names.emplace_back("ipc");
-  return_types.emplace_back(LogicalType::BOOLEAN);
-  names.emplace_back("header");
-
-  result->options = context.GetClientProperties();
-  result->logical_types = input.input_table_types;
-  result->schema = CreateArrowIpcSchema(input.input_table_types, input.input_table_names,
-                                        result->options);
-  return std::move(result);
-}
-
-void SerializeArray(const ToArrowIpcLocalState& local_state,
-                    nanoarrow::UniqueBuffer& arrow_serialized_ipc_buffer) {
-  local_state.serializer->Serialize(*local_state.appender);
-  arrow_serialized_ipc_buffer = local_state.serializer->GetHeader();
-  auto body = local_state.serializer->GetBody();
-  NANOARROW_THROW_NOT_OK(
-      ArrowBufferAppend(arrow_serialized_ipc_buffer.get(), body->data, body->size_bytes));
-}
-
-void InsertMessageToChunk(nanoarrow::UniqueBuffer& arrow_serialized_ipc_buffer,
-                          DataChunk& output) {
-  const auto ptr = reinterpret_cast<const char*>(arrow_serialized_ipc_buffer->data);
-  const auto len = arrow_serialized_ipc_buffer->size_bytes;
-  auto& vector = output.data[0];
-  auto writer = FlatVector::Writer<string_t>(vector, 1);
-  StringVector::AddAuxiliaryData(
-      vector, make_uniq<ArrowStringVectorBuffer>(std::move(arrow_serialized_ipc_buffer)));
-  writer.WriteStringRef(string_t(ptr, len));
-}
-
-OperatorResultType ToArrowIPCFunction::Function(ExecutionContext& context,
-                                                TableFunctionInput& data_p,
-                                                DataChunk& input, DataChunk& output) {
-  nanoarrow::UniqueBuffer arrow_serialized_ipc_buffer;
-  auto& data = data_p.bind_data->Cast<ToArrowIpcFunctionData>();
-  auto& local_state = data_p.local_state->Cast<ToArrowIpcLocalState>();
-  auto& global_state = data_p.global_state->Cast<ToArrowIpcGlobalState>();
-
-  bool sending_schema = false;
-
-  bool caching_disabled =
-      PhysicalOperator::SelectOperatorCachingMode(context) == OperatorCachingMode::NONE;
-
-  if (!local_state.checked_schema) {
-    if (!global_state.sent_schema) {
-      lock_guard<mutex> init_lock(global_state.lock);
-      if (!global_state.sent_schema) {
-        global_state.sent_schema = true;
-        sending_schema = true;
-      }
+    if (CIEquals(name, "compression")) {
+      value = value.Cast(factory, factory.ParseType("VARCHAR"));
+    } else if (CIEquals(name, "compression_level")) {
+      value = value.Cast(factory, factory.ParseType("BIGINT"));
     }
-    local_state.checked_schema = true;
-  }
-
-  if (sending_schema) {
-    local_state.serializer->SerializeSchema(data.schema.get());
-    arrow_serialized_ipc_buffer = local_state.serializer->GetHeader();
-    output.data[1].Append(Value::BOOLEAN(true));
-  } else {
-    if (!local_state.appender) {
-      local_state.appender = make_uniq<ArrowAppender>(
-          input.GetTypes(), data.chunk_size, data.options,
-          ArrowTypeExtensionData::GetExtensionTypes(context.client, input.GetTypes()));
-    }
-
-    local_state.appender->Append(input, 0, input.size(), input.size());
-    local_state.current_count += input.size();
-
-    if (caching_disabled || local_state.current_count >= data.chunk_size) {
-      SerializeArray(local_state, arrow_serialized_ipc_buffer);
-      local_state.appender.reset();
-      local_state.current_count = 0;
-
-      output.data[1].Append(Value::BOOLEAN(false));
-    } else {
-      return OperatorResultType::NEED_MORE_INPUT;
+    if (!bind->compression.TrySetOption(name, value)) {
+      throw BinderException("Unknown named parameter \"%s\" for to_arrow_ipc",
+                            name.c_str());
     }
   }
-  InsertMessageToChunk(arrow_serialized_ipc_buffer, output);
-  if (sending_schema) {
-    return OperatorResultType::HAVE_MORE_OUTPUT;
-  } else {
-    return OperatorResultType::NEED_MORE_INPUT;
+  bind->compression.Validate();
+
+  input.AddResultColumn("ipc", factory.ParseType("BLOB"));
+  input.AddResultColumn("header", factory.ParseType("BOOLEAN"));
+
+  for (idx_t i = 0; i < input.GetInputColumnCount(); i++) {
+    bind->names.push_back(input.GetInputColumnName(i));
+    bind->types.push_back(input.GetInputColumnType(i));
   }
+  ArrowExporter exporter(input.GetContext(), bind->types, bind->names);
+  exporter.GetSchema(*bind->schema.get());
+  CheckEncodableSchema(*bind->schema.get());
+  input.SetBindData<ToIpcBindData>(std::move(*bind));
 }
 
-OperatorFinalizeResultType ToArrowIPCFunction::FunctionFinal(ExecutionContext& context,
-                                                             TableFunctionInput& data_p,
-                                                             DataChunk& output) {
-  auto& local_state = data_p.local_state->Cast<ToArrowIpcLocalState>();
+void ToIpcInitGlobal(Operator::InitGlobalInput& input) {
+  input.SetGlobalState<ToIpcGlobalState>();
+}
 
-  if (local_state.appender) {
-    nanoarrow::UniqueBuffer arrow_serialized_ipc_buffer;
-    SerializeArray(local_state, arrow_serialized_ipc_buffer);
-    InsertMessageToChunk(arrow_serialized_ipc_buffer, output);
+void ToIpcInitLocal(Operator::InitLocalInput& input) {
+  input.SetLocalState<ToIpcLocalState>();
+}
 
-    output.data[1].Append(Value::BOOLEAN(false));
+//! Serializes every array the exporter completed, one row each
+idx_t WriteArrays(ToIpcLocalState& local, DataChunk& output, idx_t row) {
+  while (true) {
+    nanoarrow::UniqueArray array;
+    if (!local.exporter->NextArray(*array.get())) {
+      break;
+    }
+    local.serializer->Serialize(array.get());
+    // Serialize consumed the array
+    array->release = nullptr;
+    WriteMessage(output, row++, local.serializer->GetHeader(),
+                 local.serializer->GetBody(), false);
+  }
+  return row;
+}
+
+void ToIpcExec(Operator::ExecInput& input) {
+  auto& bind = input.GetBindData<ToIpcBindData>();
+  auto& global = input.GetGlobalState<ToIpcGlobalState>();
+  auto& local = input.GetLocalState<ToIpcLocalState>();
+  auto output = input.GetOutputChunk();
+
+  if (!local.serializer) {
+    local.serializer = std::make_unique<IpcSerializer>(bind.compression);
+    local.serializer->Init(bind.schema.get());
   }
 
-  return OperatorFinalizeResultType::FINISHED;
+  // The first thread to get here sends the schema, the others only send record batches
+  if (!local.checked_schema) {
+    local.checked_schema = true;
+    if (!global.sent_schema.exchange(true)) {
+      local.serializer->SerializeSchema(bind.schema.get());
+      WriteMessage(output, 0, local.serializer->GetHeader(), local.serializer->GetBody(),
+                   true);
+      output.GetVector(0).SetSize(1);
+      // The input chunk is not processed yet
+      input.SetResult(Operator::Result::HAVE_MORE_OUTPUT);
+      return;
+    }
+  }
+
+  if (!local.exporter) {
+    local.exporter = std::make_unique<ArrowExporter>(
+        input.GetContext(), bind.types, bind.names,
+        ToArrowIPCFunction::DEFAULT_CHUNK_SIZE * output.GetCapacity());
+  }
+  local.exporter->Append(input.GetInputChunk());
+  output.GetVector(0).SetSize(WriteArrays(local, output, 0));
 }
 
-TableFunction ToArrowIPCFunction::GetFunction() {
-  TableFunction fun("to_arrow_ipc", {LogicalType::TABLE}, nullptr, Bind, InitGlobal,
-                    InitLocal);
-  fun.in_out_function = Function;
-  fun.in_out_function_final = FunctionFinal;
-  fun.GetSignature().WithTypedKwargs("options", [](TypedKwargs& options) {
-    options.Add("compression", LogicalType::VARCHAR)
-        .Add("compression_level", LogicalType::BIGINT);
-  });
-  return fun;
+void ToIpcFinalize(Operator::FinalizeInput& input) {
+  auto& local = input.GetLocalState<ToIpcLocalState>();
+  auto output = input.GetOutputChunk();
+  if (!local.exporter) {
+    return;
+  }
+  local.exporter->Flush();
+  output.GetVector(0).SetSize(WriteArrays(local, output, 0));
 }
 
-void ToArrowIPCFunction::RegisterToIPCFunction(ExtensionLoader& loader) {
-  const auto function = GetFunction();
-  loader.RegisterFunction(function);
+}  // namespace
+
+void ToArrowIPCFunction::Register(Extension& extension, Factory& factory) {
+  auto op = Operator::Create(factory);
+  op.SetInitGlobalCallback(ToIpcInitGlobal)
+      .SetInitLocalCallback(ToIpcInitLocal)
+      .SetExecCallback(ToIpcExec)
+      .SetFinalizeCallback(ToIpcFinalize);
+
+  auto function = TableFunction::Create(factory);
+  function.SetName("to_arrow_ipc");
+  function.GetSignature().AddKwargs("options", factory.CreateType(LogicalTypeId::ANY));
+  function.SetBindCallback(ToIpcBind);
+  function.SetOperator(op, TableFunction::OperatorInput::TABLE);
+  extension.Register(function);
 }
+
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

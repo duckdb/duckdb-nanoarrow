@@ -3,51 +3,19 @@
 //
 // writer/to_arrow_ipc.hpp
 //
-//
 //===----------------------------------------------------------------------===//
+
 #pragma once
-#include "duckdb/function/table_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 
-#include "nanoarrow/hpp/unique.hpp"
+#include "compat.hpp"
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
-class ArrowStringVectorBuffer : public AuxiliaryDataHolder {
- public:
-  explicit ArrowStringVectorBuffer(nanoarrow::UniqueBuffer buffer_p)
-      : buffer(std::move(buffer_p)) {}
-
- private:
-  nanoarrow::UniqueBuffer buffer;
-};
-
-class ToArrowIPCFunction {
- public:
-  //! note: this is the number of vectors per chunk
+struct ToArrowIPCFunction {
+  //! note: this is the number of vectors per record batch
   static constexpr idx_t DEFAULT_CHUNK_SIZE = 120;
 
-  static TableFunction GetFunction();
-  static void RegisterToIPCFunction(ExtensionLoader& loader);
-
- private:
-  static unique_ptr<LocalTableFunctionState> InitLocal(
-      ExecutionContext& context, TableFunctionInitInput& input,
-      GlobalTableFunctionState* global_state);
-  static unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext& context,
-                                                         TableFunctionInitInput& input);
-  static unique_ptr<FunctionData> Bind(ClientContext& context,
-                                       TableFunctionBindInput& input,
-                                       vector<LogicalType>& return_types,
-                                       vector<Identifier>& names);
-  static OperatorResultType Function(ExecutionContext& context,
-                                     TableFunctionInput& data_p, DataChunk& input,
-                                     DataChunk& output);
-  static OperatorFinalizeResultType FunctionFinal(ExecutionContext& context,
-                                                  TableFunctionInput& data_p,
-                                                  DataChunk& output);
+  static void Register(Extension& extension, Factory& factory);
 };
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

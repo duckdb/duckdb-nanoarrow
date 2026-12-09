@@ -1,19 +1,12 @@
-//===----------------------------------------------------------------------===//
-//                         DuckDB - nanoarrow
-//
-// write_arrow_stream.hpp
-//
-//
-//===----------------------------------------------------------------------===//
-
 #pragma once
-#include "duckdb/function/copy_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 
-namespace duckdb {
+#include "compat.hpp"
+
 namespace ext_nanoarrow {
 
-void RegisterArrowStreamCopyFunction(ExtensionLoader& loader);
+struct ArrowStreamCopy {
+  //! Registers the arrows and arrow copy functions
+  static void Register(Extension& extension, Factory& factory);
+};
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

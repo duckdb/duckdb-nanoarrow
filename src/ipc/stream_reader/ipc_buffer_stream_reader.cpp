@@ -2,12 +2,10 @@
 
 #include <iostream>
 
-namespace duckdb {
 namespace ext_nanoarrow {
 
-IPCBufferStreamReader::IPCBufferStreamReader(vector<ArrowIPCBuffer> buffers,
-                                             Allocator& allocator)
-    : IPCStreamReader(allocator), buffers(std::move(buffers)) {}
+IPCBufferStreamReader::IPCBufferStreamReader(std::vector<ArrowIPCBuffer> buffers)
+    : buffers(std::move(buffers)) {}
 
 ArrowIpcMessageType IPCBufferStreamReader::ReadNextMessage() {
   if ((!initialized && cur_idx == buffers.size()) || finished) {
@@ -72,4 +70,3 @@ nanoarrow::UniqueBuffer IPCBufferStreamReader::GetUniqueBuffer() {
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

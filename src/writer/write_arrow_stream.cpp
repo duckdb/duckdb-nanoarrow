@@ -1,304 +1,486 @@
-
 #include "write_arrow_stream.hpp"
 
-#include "duckdb/common/multi_file/multi_file_function.hpp"
-#include "file_scanner/arrow_multi_file_info.hpp"
+#include <algorithm>
 
-#include "duckdb/common/serializer/buffered_file_writer.hpp"
-#include "duckdb/function/copy_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-
-#include "nanoarrow/nanoarrow_ipc.hpp"
-
-#include "nanoarrow_errors.hpp"
-#include "table_function/read_arrow.hpp"
-#include "utf8proc_wrapper.hpp"
+#include "ipc/stream_reader/ipc_file_stream_reader.hpp"
+#include "table_function/ipc_scan_common.hpp"
 #include "writer/arrow_stream_writer.hpp"
-
-namespace duckdb {
 
 namespace ext_nanoarrow {
 
 namespace {
 
-struct ArrowWriteBindData : public TableFunctionData {
-  ClientProperties options;
-  vector<LogicalType> sql_types;
+constexpr idx_t kDefaultRowGroupSize = 122880;
+
+struct CopyToBindData {
+  std::vector<std::string> names;
+  std::vector<LogicalType> types;
   nanoarrow::UniqueSchema schema;
-  vector<pair<string, string>> kv_metadata;
-  vector<ArrowFieldMetadata> field_metadata;
   ArrowIpcCompressionOptions compression;
   bool file_format = true;
   bool size_metadata = false;
-  idx_t row_group_size = 122880;
-  string type_metadata_namespace;
+  idx_t row_group_size = kDefaultRowGroupSize;
 };
 
-struct ArrowWriteGlobalState : public GlobalFunctionData {
-  unique_ptr<ArrowStreamWriter> writer;
+struct CopyToInitData {
+  std::unique_ptr<ArrowStreamWriter> writer;
 };
 
-// Reads the entries of a STRUCT option value as key/value pairs, blobs as raw bytes
-vector<pair<string, string>> ReadMetadataPairs(const Value& kv_struct,
-                                               const string& what) {
-  auto& kv_struct_type = kv_struct.type();
-  if (kv_struct.IsNull() || kv_struct_type.id() != LogicalTypeId::STRUCT) {
-    throw BinderException("Expected %s to be a STRUCT", what);
+struct CopyToBatchData {
+  std::vector<IpcMessage> messages;
+};
+
+//! Reads the entries of a STRUCT option value as key/value pairs
+std::vector<std::pair<std::string, std::string>> ReadMetadataPairs(
+    const Value& kv_struct, const std::string& what) {
+  if (kv_struct.IsNull() ||
+      kv_struct.GetLogicalType().GetTypeId() != LogicalTypeId::STRUCT) {
+    throw BinderException("Expected %s to be a STRUCT", what.c_str());
   }
-  vector<pair<string, string>> result;
-  auto& values = StructValue::GetChildren(kv_struct);
-  for (idx_t i = 0; i < values.size(); i++) {
-    const auto& value = values[i];
-    const auto& key = StructType::GetChildName(kv_struct_type, i).GetIdentifierName();
+  auto type = kv_struct.GetLogicalType();
+  std::vector<std::pair<std::string, std::string>> result;
+  for (idx_t i = 0; i < kv_struct.GetChildCount(); i++) {
+    auto value = kv_struct.GetChild(i);
+    const auto key = type.GetStructChildName(i);
     if (value.IsNull()) {
-      throw BinderException("Metadata value for key \"%s\" must not be NULL", key);
+      throw BinderException("Metadata value for key \"%s\" must not be NULL",
+                            key.c_str());
     }
-    auto bytes = value.type().id() == LogicalTypeId::BLOB ? StringValue::Get(value)
-                                                          : value.ToString();
-    if (!Utf8Proc::IsValid(bytes.data(), bytes.size())) {
-      throw BinderException("Metadata value for key \"%s\" is not valid UTF-8", key);
+    std::string bytes;
+    if (value.GetLogicalType().GetTypeId() == LogicalTypeId::BLOB) {
+      bytes = std::string(value.Get<blob_t>().view());
+    } else {
+      bytes = value.ToText();
     }
-    if (bytes.find('\0') != string::npos) {
+    if (!IsValidUtf8(bytes)) {
+      throw BinderException("Metadata value for key \"%s\" is not valid UTF-8",
+                            key.c_str());
+    }
+    if (bytes.find('\0') != std::string::npos) {
       throw BinderException("Metadata value for key \"%s\" must not contain NUL bytes",
-                            key);
+                            key.c_str());
     }
     result.emplace_back(key, std::move(bytes));
   }
   return result;
 }
 
-// Reads a STRUCT of column name to STRUCT of key/value pairs
-vector<ArrowFieldMetadata> ReadFieldMetadata(const Value& columns,
-                                             const vector<Identifier>& names) {
-  if (columns.IsNull() || columns.type().id() != LogicalTypeId::STRUCT) {
+//! Reads a STRUCT of column name to STRUCT of key/value pairs
+std::vector<ArrowFieldMetadata> ReadFieldMetadata(const Value& columns,
+                                                  const std::vector<std::string>& names) {
+  if (columns.IsNull() || columns.GetLogicalType().GetTypeId() != LogicalTypeId::STRUCT) {
     throw BinderException("Expected field_metadata argument to be a STRUCT");
   }
-  vector<ArrowFieldMetadata> result;
-  auto& values = StructValue::GetChildren(columns);
-  for (idx_t i = 0; i < values.size(); i++) {
-    const auto& column = StructType::GetChildName(columns.type(), i).GetIdentifierName();
+  auto type = columns.GetLogicalType();
+  std::vector<ArrowFieldMetadata> result;
+  for (idx_t i = 0; i < columns.GetChildCount(); i++) {
+    const auto column = type.GetStructChildName(i);
     idx_t column_index = 0;
-    while (column_index < names.size() && names[column_index] != column) {
+    while (column_index < names.size() &&
+           !CIEquals(names[column_index], column.c_str())) {
       column_index++;
     }
     if (column_index == names.size()) {
       throw BinderException(
-          "Column \"%s\" in field_metadata is not among the written columns", column);
+          "Column \"%s\" in field_metadata is not among the written columns",
+          column.c_str());
     }
-    auto what = StringUtil::Format("field_metadata entry for column \"%s\"", column);
-    result.push_back({column_index, ReadMetadataPairs(values[i], what)});
+    auto what = Format("field_metadata entry for column \"%s\"", column.c_str());
+    result.push_back({column_index, ReadMetadataPairs(columns.GetChild(i), what)});
   }
   return result;
 }
 
-unique_ptr<FunctionData> ArrowWriteBind(ClientContext& context,
-                                        CopyFunctionBindInput& input,
-                                        const vector<Identifier>& names,
-                                        const vector<LogicalType>& sql_types) {
-  D_ASSERT(names.size() == sql_types.size());
-  auto bind_data = make_uniq<ArrowWriteBindData>();
-  bind_data->options = context.GetClientProperties();
-  bind_data->schema = CreateArrowIpcSchema(sql_types, names, bind_data->options);
-  // Arrow recommends .arrow for the file format and .arrows for the stream
-  bind_data->file_format = !StringUtil::CIEquals(input.info.format, "arrows");
+void CopyToBind(CopyFunction::CopyToBindInput& input) {
+  auto bind = std::make_unique<CopyToBindData>();
+  bind->file_format = input.GetUserData<bool>();
+  std::vector<std::pair<std::string, std::string>> kv_metadata;
+  std::vector<ArrowFieldMetadata> field_metadata;
+  std::string type_metadata_namespace;
+  for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+    bind->names.push_back(input.GetColumnName(i));
+    bind->types.push_back(input.GetColumnType(i));
+  }
 
-  for (auto& option : input.info.options) {
-    const auto loption = StringUtil::Lower(option.first.GetIdentifierName());
-    if (loption == "size_metadata") {
-      if (option.second.size() > 1) {
+  for (idx_t i = 0; i < input.GetOptionCount(); i++) {
+    const auto name = Lower(input.GetOptionName(i));
+    auto value = input.GetOptionValue(i);
+    // A parenthesized list is a tuple, and every option takes one value
+    if (value.GetLogicalType().GetTypeId() == LogicalTypeId::TUPLE) {
+      const auto count = value.GetChildCount();
+      if (name == "size_metadata" && count > 1) {
         throw BinderException("SIZE_METADATA accepts at most one argument");
       }
-      bind_data->size_metadata =
-          option.second.empty() ||
-          BooleanValue::Get(option.second[0].DefaultCastAs(LogicalType::BOOLEAN));
+      if (count != 1 && name != "size_metadata") {
+        throw BinderException("%s requires exactly one argument", Upper(name).c_str());
+      }
+      if (count == 1) {
+        value = value.GetChild(0);
+      }
+    }
+    if (bind->compression.TrySetOption(name, value)) {
       continue;
     }
-    if (option.second.size() != 1) {
-      throw BinderException("%s requires exactly one argument",
-                            StringUtil::Upper(loption));
-    }
-
-    if (bind_data->compression.TrySetOption(loption, option.second[0])) {
-      continue;
-    }
-    if (loption == "chunk_size") {
-      bind_data->row_group_size = option.second[0].GetValue<uint64_t>();
-    } else if (loption == "kv_metadata") {
-      bind_data->kv_metadata =
-          ReadMetadataPairs(option.second[0], "kv_metadata argument");
-    } else if (loption == "field_metadata") {
-      bind_data->field_metadata = ReadFieldMetadata(option.second[0], names);
-    } else if (loption == "type_metadata_namespace") {
-      if (option.second[0].IsNull()) {
+    if (name == "size_metadata") {
+      bind->size_metadata = value.GetLogicalType().GetTypeId() == LogicalTypeId::BOOLEAN
+                                ? value.Get<bool>()
+                                : value
+                                      .Cast(input.GetContext().GetFactory(),
+                                            input.GetContext().GetFactory().CreateType(
+                                                LogicalTypeId::BOOLEAN))
+                                      .Get<bool>();
+    } else if (name == "chunk_size") {
+      bind->row_group_size = value.Get<uint64_t>();
+    } else if (name == "kv_metadata") {
+      kv_metadata = ReadMetadataPairs(value, "kv_metadata argument");
+    } else if (name == "field_metadata") {
+      field_metadata = ReadFieldMetadata(value, bind->names);
+    } else if (name == "type_metadata_namespace") {
+      if (value.IsNull()) {
         throw BinderException("TYPE_METADATA_NAMESPACE must not be NULL");
       }
-      bind_data->type_metadata_namespace = option.second[0].ToString();
-      if (bind_data->type_metadata_namespace.empty()) {
+      type_metadata_namespace = value.ToText();
+      if (type_metadata_namespace.empty()) {
         throw BinderException("TYPE_METADATA_NAMESPACE must not be empty");
       }
       // The Arrow format reserves the ARROW namespace of custom_metadata keys
-      const auto& type_metadata_namespace = bind_data->type_metadata_namespace;
       if (type_metadata_namespace == "ARROW" ||
-          StringUtil::StartsWith(type_metadata_namespace, "ARROW:")) {
+          type_metadata_namespace.compare(0, 6, "ARROW:") == 0) {
         throw BinderException(
             "TYPE_METADATA_NAMESPACE \"%s\" is in the ARROW namespace, which the Arrow "
             "format reserves",
-            type_metadata_namespace);
+            type_metadata_namespace.c_str());
       }
+    } else {
+      throw BinderException("Unknown option \"%s\" for the Arrow IPC copy function",
+                            name.c_str());
     }
   }
-  bind_data->compression.Validate();
-  if (!bind_data->type_metadata_namespace.empty()) {
-    const auto& type_metadata_namespace = bind_data->type_metadata_namespace;
-    for (const auto& field : bind_data->field_metadata) {
-      for (const auto& item : field.metadata) {
-        if (ArrowStreamWriter::IsTypeMetadataKey(item.first, type_metadata_namespace)) {
-          throw BinderException(
-              "FIELD_METADATA key \"%s\" is reserved by TYPE_METADATA_NAMESPACE",
-              item.first);
-        }
-      }
-    }
-    // DuckDB owns the metadata of the schema it exports, so copy into a nanoarrow owned
-    // schema before adding to it. Every output file copies this schema.
-    nanoarrow::UniqueSchema schema;
-    NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(bind_data->schema.get(), schema.get()));
-    ArrowStreamWriter::SetTypeMetadata(*schema.get(), sql_types, type_metadata_namespace);
-    bind_data->schema = std::move(schema);
-  }
-
-  if (bind_data->size_metadata) {
-    if (!bind_data->file_format) {
+  bind->compression.Validate();
+  if (bind->size_metadata) {
+    if (!bind->file_format) {
       throw BinderException(
           "SIZE_METADATA requires the Arrow IPC file format, use FORMAT ARROW or the "
           ".arrow extension");
     }
-    if (FileSystem::IsRemoteFile(input.info.file_path)) {
+    if (input.GetContext().GetFileSystem().IsRemote(input.GetFilePath())) {
       throw BinderException(
           "SIZE_METADATA requires a seekable local output to update the schema");
     }
-    for (const auto& item : bind_data->kv_metadata) {
+    for (const auto& item : kv_metadata) {
       if (ArrowStreamWriter::IsSizeMetadataKey(item.first)) {
         throw BinderException("KV_METADATA key \"%s\" is written by SIZE_METADATA",
-                              item.first);
+                              item.first.c_str());
+      }
+    }
+  }
+  if (!type_metadata_namespace.empty()) {
+    for (const auto& field : field_metadata) {
+      for (const auto& item : field.metadata) {
+        if (ArrowStreamWriter::IsTypeMetadataKey(item.first, type_metadata_namespace)) {
+          throw BinderException(
+              "FIELD_METADATA key \"%s\" is reserved by TYPE_METADATA_NAMESPACE",
+              item.first.c_str());
+        }
       }
     }
   }
 
-  bind_data->sql_types = sql_types;
-
-  return std::move(bind_data);
-}
-
-unique_ptr<GlobalFunctionData> ArrowWriteInitializeGlobal(ClientContext& context,
-                                                          FunctionData& bind_data,
-                                                          const string& file_path) {
-  auto global_state = make_uniq<ArrowWriteGlobalState>();
-  auto& arrow_bind = bind_data.Cast<ArrowWriteBindData>();
-
-  auto& fs = FileSystem::GetFileSystem(context);
-  global_state->writer = make_uniq<ArrowStreamWriter>(
-      arrow_bind.options, fs, file_path, arrow_bind.sql_types, *arrow_bind.schema.get(),
-      arrow_bind.kv_metadata, arrow_bind.field_metadata, arrow_bind.compression,
-      arrow_bind.file_format, arrow_bind.size_metadata);
-  global_state->writer->WriteSchema();
-  return std::move(global_state);
-}
-
-void ArrowWriteFinalize(ClientContext& context, FunctionData& bind_data,
-                        GlobalFunctionData& gstate) {
-  auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
-  global_state.writer->Finalize();
-}
-
-void ArrowWriteGetWrittenStatistics(ClientContext& context, FunctionData& bind_data,
-                                    GlobalFunctionData& gstate,
-                                    CopyFunctionFileStatistics& statistics) {
-  auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
-  global_state.writer->SetWrittenStatistics(statistics);
-}
-
-// Batch copies still ask for a local state, which prepare_batch and flush_batch never use
-unique_ptr<LocalFunctionData> ArrowWriteInitializeLocal(ExecutionContext& context,
-                                                        FunctionData& bind_data_p) {
-  return make_uniq<LocalFunctionData>();
-}
-
-CopyFunctionExecutionMode ArrowWriteExecutionMode(bool preserve_insertion_order,
-                                                  bool supports_batch_index) {
-  if (!preserve_insertion_order) {
-    return CopyFunctionExecutionMode::PARALLEL_COPY_TO_FILE;
+  // The exporter owns the metadata of the schema it exports, so copy into a nanoarrow
+  // owned schema before adding to it
+  nanoarrow::UniqueSchema exported;
+  ArrowExporter exporter(input.GetContext(), bind->types, bind->names);
+  exporter.GetSchema(*exported.get());
+  CheckEncodableSchema(*exported.get());
+  NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(exported.get(), bind->schema.get()));
+  if (!kv_metadata.empty()) {
+    ArrowStreamWriter::SetSchemaMetadata(bind->schema.get(), kv_metadata);
   }
-  if (supports_batch_index) {
-    return CopyFunctionExecutionMode::BATCH_COPY_TO_FILE;
+  for (const auto& field : field_metadata) {
+    ArrowStreamWriter::SetSchemaMetadata(bind->schema->children[field.column_index],
+                                         field.metadata);
   }
-  return CopyFunctionExecutionMode::REGULAR_COPY_TO_FILE;
-}
-
-optional_idx ArrowWriteDesiredBatchSize(ClientContext& context,
-                                        FunctionData& bind_data_p) {
-  auto& bind_data = bind_data_p.Cast<ArrowWriteBindData>();
-  return optional_idx(bind_data.row_group_size);
-}
-
-idx_t ArrowWriteFileSizeBytes(GlobalFunctionData& gstate) {
-  auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
-  // A file with no row groups would rotate forever
-  if (global_state.writer->NumberOfRowGroups() == 0) {
-    return 0;
+  if (!type_metadata_namespace.empty()) {
+    ArrowStreamWriter::SetTypeMetadata(*bind->schema.get(), bind->types,
+                                       type_metadata_namespace);
   }
-  return global_state.writer->FileSize();
+  input.SetBindData<CopyToBindData>(std::move(*bind));
 }
 
-struct ArrowWriteBatchData : public PreparedBatchData {
-  unique_ptr<ColumnDataCollectionSerializer> serializer;
+void CopyToBatchSize(CopyFunction::CopyToBatchSizeInput& input) {
+  input.SetTarget(input.GetBindData<CopyToBindData>().row_group_size);
+}
+
+void CopyToInit(CopyFunction::CopyToInitInput& input) {
+  auto& bind = input.GetBindData<CopyToBindData>();
+  auto fs = input.GetContext().GetFileSystem();
+  auto handle =
+      fs.OpenFile(input.GetFilePath(), {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(bind.schema.get(), schema.get()));
+  CopyToInitData init;
+  init.writer = std::make_unique<ArrowStreamWriter>(std::move(handle), std::move(schema),
+                                                    bind.compression, bind.file_format,
+                                                    bind.size_metadata);
+  init.writer->WriteSchema();
+  input.SetInitData<CopyToInitData>(std::move(init));
+}
+
+//! Batches are prepared on several threads, and only read the shared schema
+void CopyToBatch(CopyFunction::CopyToBatchInput& input) {
+  auto& bind = input.GetBindData<CopyToBindData>();
+  auto collection = input.TakeBatch();
+  CopyToBatchData batch;
+  if (collection.GetRowCount() == 0) {
+    input.SetBatchData<CopyToBatchData>(std::move(batch));
+    return;
+  }
+
+  // A batch is one record batch, however many chunks it holds
+  ArrowExporter exporter(input.GetContext(), bind.types, bind.names,
+                         collection.GetRowCount());
+  auto shared = collection.CreateSharedScanState();
+  auto worker = collection.CreateWorkerScanState();
+  auto& factory = input.GetContext().GetFactory();
+  DataChunk chunk(factory, bind.types);
+  while (collection.Scan(shared, worker, chunk)) {
+    exporter.Append(chunk);
+  }
+  exporter.Flush();
+
+  auto& writer = *input.GetInitData<CopyToInitData>().writer;
+  IpcSerializer serializer(bind.compression, &writer.CompressionContexts());
+  serializer.Init(bind.schema.get());
+  while (true) {
+    nanoarrow::UniqueArray array;
+    if (!exporter.NextArray(*array.get())) {
+      break;
+    }
+    serializer.SetBody(writer.TakeBodyBuffer());
+    serializer.Serialize(array.get());
+    array->release = nullptr;
+    batch.messages.push_back(IpcMessage{serializer.GetHeader(), serializer.GetBody(),
+                                        serializer.BatchMeasure()});
+  }
+  input.SetBatchData<CopyToBatchData>(std::move(batch));
+}
+
+void CopyToFlush(CopyFunction::CopyToFlushInput& input) {
+  auto& init = input.GetInitData<CopyToInitData>();
+  auto& batch = input.GetBatchData<CopyToBatchData>();
+  for (auto& message : batch.messages) {
+    init.writer->Flush(message);
+    init.writer->ReturnBodyBuffer(std::move(message.body));
+  }
+}
+
+void CopyToFinalize(CopyFunction::CopyToFinalizeInput& input) {
+  input.GetInitData<CopyToInitData>().writer->Finalize();
+}
+
+void CopyToStatistics(CopyFunction::CopyToStatisticsInput& input) {
+  const auto& writer = *input.GetInitData<CopyToInitData>().writer;
+  const auto& stats = writer.BatchStats();
+  input.SetRowCount(static_cast<idx_t>(stats.row_count));
+  input.SetFileSize(writer.FileSize());
+  if (writer.HasFooter()) {
+    input.SetFooterSize(writer.FooterSize());
+  }
+  input.SetExtraInfo("record_batch_count", static_cast<idx_t>(stats.record_batch_count));
+  input.SetExtraInfo("total_compressed_size",
+                     static_cast<idx_t>(stats.total_compressed_size));
+  input.SetExtraInfo("total_uncompressed_size",
+                     static_cast<idx_t>(stats.total_uncompressed_size));
+  input.SetExtraInfo("peak_read_memory_bytes",
+                     static_cast<idx_t>(ArrowBatchStatsPeakReadMemoryBytes(&stats)));
+  input.SetExtraInfo("schema_size_bytes", writer.SchemaMessageSize());
+}
+
+void CopyToFileSize(CopyFunction::CopyToFileSizeInput& input) {
+  const auto& writer = *input.GetInitData<CopyToInitData>().writer;
+  input.SetFileSize(writer.RowGroupCount() == 0 ? 0 : writer.FileSize());
+}
+
+// ---------------------------------------------------------------------------
+// COPY FROM
+// ---------------------------------------------------------------------------
+
+struct CopyFromBindData {
+  std::vector<std::string> paths;
+  std::vector<LogicalType> expected;
 };
 
-// Batch preparation runs concurrently and only reads the shared schema.
-unique_ptr<PreparedBatchData> ArrowWritePrepareBatch(
-    ClientContext& context, FunctionData& bind_data, GlobalFunctionData& gstate,
-    unique_ptr<ColumnDataCollection> collection) {
-  auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
+//! The files are read one after the other, and the threads take turns decoding batches
+struct CopyFromGlobalState {
+  explicit CopyFromGlobalState(const std::vector<std::string>& paths_p)
+      : paths(paths_p) {}
 
-  auto batch = make_uniq<ArrowWriteBatchData>();
-  batch->serializer = global_state.writer->NewSerializer();
-  batch->serializer->Serialize(*collection);
-  collection->Reset();
+  //! Reads the next batch of the current file, moving on to the next file at its end
+  bool NextBatch(Context& context, ArrowArray* out, const ArrowSchema** schema) {
+    std::lock_guard<std::mutex> guard(lock);
+    while (true) {
+      if (!reader) {
+        if (next_path >= paths.size()) {
+          return false;
+        }
+        auto fs = context.GetFileSystem();
+        const auto& path = paths[next_path++];
+        reader = std::make_unique<IPCFileStreamReader>(
+            fs.OpenFile(path, {FileFlags::READ}), path);
+      }
+      if (schema) {
+        *schema = reader->GetOutputSchema();
+      }
+      try {
+        if (reader->GetNextBatch(out)) {
+          return true;
+        }
+      } catch (...) {
+        reader->Abort();
+        throw;
+      }
+      reader.reset();
+    }
+  }
 
-  return std::move(batch);
+  std::mutex lock;
+  std::vector<std::string> paths;
+  idx_t next_path = 0;
+  std::unique_ptr<IPCFileStreamReader> reader;
+};
+
+struct CopyFromLocalState {
+  nanoarrow::UniqueSchema schema;
+  std::unique_ptr<ArrowImporter> importer;
+  bool pending = false;
+  std::unique_ptr<DataChunk> current;
+};
+
+std::unique_ptr<IPCFileStreamReader> OpenForCopy(Context& context,
+                                                 const std::string& path) {
+  auto fs = context.GetFileSystem();
+  return std::make_unique<IPCFileStreamReader>(fs.OpenFile(path, {FileFlags::READ}),
+                                               path);
 }
 
-void ArrowWriteFlushBatch(ClientContext& context, FunctionData& bind_data,
-                          GlobalFunctionData& gstate, PreparedBatchData& batch_p) {
-  auto& global_state = gstate.Cast<ArrowWriteGlobalState>();
-  auto& batch = batch_p.Cast<ArrowWriteBatchData>();
-  global_state.writer->Flush(*batch.serializer);
+bool IsGlob(const std::string& path) {
+  return path.find_first_of("*?[") != std::string::npos;
+}
+
+void CopyFromBind(CopyFunction::CopyFromBindInput& input) {
+  CopyFromBindData bind;
+  for (idx_t i = 0; i < input.GetOptionCount(); i++) {
+    throw BinderException("Unsupported option for COPY FROM: %s",
+                          input.GetOptionName(i).c_str());
+  }
+  for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+    bind.expected.push_back(input.GetColumnType(i));
+  }
+  const auto path = input.GetFilePath();
+  if (IsGlob(path)) {
+    bind.paths = input.GetContext().GetFileSystem().Glob(path);
+    std::sort(bind.paths.begin(), bind.paths.end());
+    if (bind.paths.empty()) {
+      throw IOException("No files found that match the pattern \"%s\"", path.c_str());
+    }
+  } else {
+    bind.paths.push_back(path);
+  }
+  // The first file decides the columns, the others are checked as they are read
+  auto reader = OpenForCopy(input.GetContext(), bind.paths[0]);
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(reader->GetOutputSchema(), schema.get()));
+  ArrowImporter importer(input.GetContext(), *schema.get());
+  if (importer.GetSchema().GetFieldCount() != bind.expected.size()) {
+    throw BinderException(
+        "Arrow IPC file \"%s\" has %llu columns, but the table expects %llu",
+        bind.paths[0].c_str(),
+        static_cast<unsigned long long>(importer.GetSchema().GetFieldCount()),
+        static_cast<unsigned long long>(bind.expected.size()));
+  }
+  input.SetBindData<CopyFromBindData>(std::move(bind));
+}
+
+void CopyFromInitGlobal(CopyFunction::CopyFromInitGlobalInput& input) {
+  auto& bind = input.GetBindData<CopyFromBindData>();
+  input.SetGlobalState<CopyFromGlobalState>(bind.paths);
+}
+
+void CopyFromInitLocal(CopyFunction::CopyFromInitLocalInput& input) {
+  input.SetLocalState<CopyFromLocalState>();
+}
+
+void CopyFromExec(CopyFunction::CopyFromExecInput& input) {
+  auto& bind = input.GetBindData<CopyFromBindData>();
+  auto& global = input.GetGlobalState<CopyFromGlobalState>();
+  auto& local = input.GetLocalState<CopyFromLocalState>();
+  auto output = input.GetOutputChunk();
+  auto& factory = input.GetContext().GetFactory();
+
+  while (true) {
+    if (local.pending) {
+      auto chunk = local.importer->NextChunk();
+      if (chunk) {
+        const auto rows = chunk.GetRowCount();
+        for (idx_t col = 0; col < chunk.GetVectorCount(); col++) {
+          auto source = chunk.GetVector(col);
+          auto target = output.GetVector(col);
+          if (bind.expected[col] == source.GetLogicalType()) {
+            target.Reference(source);
+          } else {
+            source.Cast(factory, target);
+          }
+        }
+        output.GetVector(0).SetSize(rows);
+        local.current = std::make_unique<DataChunk>(std::move(chunk));
+        return;
+      }
+      local.pending = false;
+    }
+
+    nanoarrow::UniqueArray array;
+    const ArrowSchema* schema = nullptr;
+    if (!global.NextBatch(input.GetContext(), array.get(), &schema)) {
+      return;
+    }
+    if (!local.importer) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaDeepCopy(schema, local.schema.get()));
+      local.importer = std::make_unique<ArrowImporter>(
+          input.GetContext(), *local.schema.get(), output.GetCapacity());
+    }
+    local.importer->Append(*array.get(), true, true);
+    array->release = nullptr;
+    local.pending = true;
+  }
+}
+
+void RegisterCopy(Extension& extension, Factory& factory, const char* name,
+                  bool file_format) {
+  auto function = CopyFunction::Create(factory);
+  function.SetName(name);
+  function.SetFileExtension(name);
+  function.SetUserData<bool>(file_format);
+  function.SetCopyToBindCallback(CopyToBind)
+      .SetCopyToBatchSizeCallback(CopyToBatchSize)
+      .SetCopyToInitCallback(CopyToInit)
+      .SetCopyToBatchCallback(CopyToBatch)
+      .SetCopyToFlushCallback(CopyToFlush)
+      .SetCopyToFinalizeCallback(CopyToFinalize)
+      .SetCopyToStatisticsCallback(CopyToStatistics)
+      .SetCopyToFileSizeCallback(CopyToFileSize)
+      .SetCopyFromBindCallback(CopyFromBind)
+      .SetCopyFromInitGlobalCallback(CopyFromInitGlobal)
+      .SetCopyFromInitLocalCallback(CopyFromInitLocal)
+      .SetCopyFromExecCallback(CopyFromExec);
+  extension.Register(function);
 }
 
 }  // namespace
 
-void RegisterArrowStreamCopyFunction(ExtensionLoader& loader) {
-  CopyFunction function("arrows");
-  function.copy_to_bind = ArrowWriteBind;
-  function.copy_to_initialize_global = ArrowWriteInitializeGlobal;
-  function.copy_to_initialize_local = ArrowWriteInitializeLocal;
-  function.copy_to_finalize = ArrowWriteFinalize;
-  function.copy_to_get_written_statistics = ArrowWriteGetWrittenStatistics;
-  function.execution_mode = ArrowWriteExecutionMode;
-  function.copy_from_bind = MultiFileFunction<ArrowMultiFileInfo>::MultiFileBindCopy;
-  function.copy_from_function = ReadArrowStreamFunction();
-  function.prepare_batch = ArrowWritePrepareBatch;
-  function.flush_batch = ArrowWriteFlushBatch;
-  function.desired_batch_size = ArrowWriteDesiredBatchSize;
-  function.file_size_bytes = ArrowWriteFileSizeBytes;
-
-  function.extension = "arrows";
-  loader.RegisterFunction(function);
-
-  function.name = "arrow";
-  function.extension = "arrow";
-  loader.RegisterFunction(function);
+void ArrowStreamCopy::Register(Extension& extension, Factory& factory) {
+  // Arrow recommends .arrow for the file format and .arrows for the stream
+  RegisterCopy(extension, factory, "arrows", false);
+  RegisterCopy(extension, factory, "arrow", true);
 }
 
 }  // namespace ext_nanoarrow
-}  // namespace duckdb

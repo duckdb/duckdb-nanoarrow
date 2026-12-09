@@ -44,7 +44,7 @@ jobs:
       - name: Use the built DuckDB library
         run: |
           cp build/release/src/libduckdb.dylib "node_modules/@duckdb/node-bindings-darwin-$(node -p 'process.arch')/libduckdb.dylib"
-          node -e "require('assert').match(require('@duckdb/node-bindings').library_version(), /^v2\\.0\\./)"
+          node -e "require('assert').match(require('@duckdb/node-bindings').library_version(), /^v2\\./)"
 
       - name: Run JS tests
         run: |
